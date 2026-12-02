@@ -1,0 +1,223 @@
+import { useCallback, useEffect, useState } from 'react';
+import { Bell, Check, Trash2, X } from 'lucide-react';
+import { apiFetch } from '../../lib/api.ts';
+import { useAuth } from '../../contexts/AuthContext.tsx';
+import { useToast } from '../../contexts/ToastContext.tsx';
+import { EmptyState } from '../../components/ui/EmptyState.tsx';
+import type { AppRoute, NotificationItem } from '../../types/mystudent.ts';
+
+interface NotificationsDrawerProps {
+  open: boolean;
+  onClose: () => void;
+  onUnreadCountChange: (count: number) => void;
+  onNavigate: (route: AppRoute) => void;
+}
+
+export function NotificationsDrawer({
+  open,
+  onClose,
+  onUnreadCountChange,
+  onNavigate,
+}: NotificationsDrawerProps) {
+  const { subscribeRealtime } = useAuth();
+  const { showToast } = useToast();
+  const [items, setItems] = useState<NotificationItem[]>([]);
+  const [loading, setLoading] = useState(false);
+
+  const loadNotifications = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await apiFetch<{ notifications: NotificationItem[]; unreadCount: number }>(
+        '/api/notifications'
+      );
+      setItems(res.notifications);
+      onUnreadCountChange(res.unreadCount);
+    } catch {
+      // ignore transient load failure
+    } finally {
+      setLoading(false);
+    }
+  }, [onUnreadCountChange]);
+
+  useEffect(() => {
+    loadNotifications();
+    const unsub = subscribeRealtime((evt) => {
+      if (evt.type === 'notification:new' || evt.type === 'message:new') {
+        loadNotifications();
+      }
+    });
+    return unsub;
+  }, [loadNotifications, subscribeRealtime]);
+
+  const markRead = async (id: string) => {
+    try {
+      await apiFetch(`/api/notifications/${id}/read`, { method: 'PATCH' });
+      setItems((prev) => {
+        const next = prev.map((n) => (n.id === id ? { ...n, isRead: true } : n));
+        onUnreadCountChange(next.filter((n) => !n.isRead).length);
+        return next;
+      });
+    } catch {
+      showToast('No se pudo marcar como leída.', 'error');
+    }
+  };
+
+  const markAllRead = async () => {
+    try {
+      await apiFetch('/api/notifications/read-all', { method: 'POST' });
+      setItems((prev) => prev.map((n) => ({ ...n, isRead: true })));
+      onUnreadCountChange(0);
+    } catch {
+      showToast('No se pudieron marcar las notificaciones.', 'error');
+    }
+  };
+
+  const deleteNotif = async (id: string) => {
+    try {
+      await apiFetch(`/api/notifications/${id}`, { method: 'DELETE' });
+      setItems((prev) => {
+        const next = prev.filter((n) => n.id !== id);
+        onUnreadCountChange(next.filter((n) => !n.isRead).length);
+        return next;
+      });
+    } catch {
+      showToast('No se pudo eliminar la notificación.', 'error');
+    }
+  };
+
+  if (!open) return null;
+
+  const routeFromLink = (linkPath: string | null): AppRoute | null => {
+    if (!linkPath) return null;
+    if (linkPath.includes('study-rooms') || linkPath.includes('study_rooms')) return 'study_rooms';
+    if (linkPath.includes('messages')) return 'messages';
+    if (linkPath.includes('social')) return 'social';
+    if (linkPath.includes('groups')) return 'social';
+    if (linkPath.includes('gamification')) return 'gamification';
+    if (linkPath.includes('support')) return 'support';
+    if (linkPath.includes('reminders')) return 'reminders';
+    if (linkPath.includes('study')) return 'study';
+    if (linkPath.includes('schedule') || linkPath.includes('horario')) return 'schedule';
+    if (linkPath.includes('academic')) return 'academic';
+    if (linkPath.includes('recruitment') || linkPath.includes('postul')) return 'recruitment';
+    if (linkPath.includes('admin')) return 'admin';
+    return 'dashboard';
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex justify-end bg-slate-950/40 backdrop-blur-sm"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <aside className="w-full max-w-md glass-floating border-l border-slate-200/70 dark:border-white/10 h-full flex flex-col">
+        <div className="flex items-center justify-between border-b border-slate-200/70 dark:border-white/10 px-5 py-4">
+          <h2 className="text-base font-semibold text-slate-900 dark:text-white">Notificaciones</h2>
+          <div className="flex items-center gap-2">
+            {items.some((n) => !n.isRead) && (
+              <button
+                type="button"
+                onClick={markAllRead}
+                className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap"
+              >
+                Marcar todas leídas
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                window.dispatchEvent(
+                  new CustomEvent('mystudent:open-settings', { detail: { tab: 'notifications' } })
+                );
+              }}
+              className="rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              Preferencias
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Cerrar notificaciones"
+              className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
+          {loading && items.length === 0 ? (
+            <p className="text-sm text-slate-500 text-center py-8">Cargando notificaciones...</p>
+          ) : items.length === 0 ? (
+            <EmptyState
+              icon={<Bell className="w-5 h-5" />}
+              title="Sin notificaciones"
+              description="Aquí aparecerán solicitudes de amistad, mensajes, invitaciones y logros."
+            />
+          ) : (
+            items.map((n) => (
+              <div
+                key={n.id}
+                className={`rounded-xl border p-3.5 transition-colors ${
+                  n.isRead
+                    ? 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'
+                    : 'border-blue-200 dark:border-blue-900/60 bg-blue-50/40 dark:bg-blue-950/20'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!n.isRead) markRead(n.id);
+                      const dest = routeFromLink(n.linkPath);
+                      if (dest) {
+                        onNavigate(dest);
+                        onClose();
+                      }
+                    }}
+                    className="text-left flex-1 min-w-0"
+                  >
+                    <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                      {n.title}
+                    </p>
+                    <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">{n.body}</p>
+                    <p className="mt-1 text-[11px] text-slate-400 tabular-nums">
+                      {new Date(n.createdAt).toLocaleString('es-ES', {
+                        day: '2-digit',
+                        month: 'short',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}
+                    </p>
+                  </button>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {!n.isRead && (
+                      <button
+                        type="button"
+                        onClick={() => markRead(n.id)}
+                        title="Marcar como leída"
+                        className="rounded-lg p-1 text-blue-600 hover:bg-blue-100 dark:hover:bg-blue-900/40"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => deleteNotif(n.id)}
+                      title="Eliminar"
+                      className="rounded-lg p-1 text-slate-400 hover:text-red-600 hover:bg-slate-100 dark:hover:bg-slate-800"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      </aside>
+    </div>
+  );
+}

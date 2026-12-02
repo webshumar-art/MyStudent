@@ -1,0 +1,1031 @@
+import { Router } from 'express';
+import { and, desc, eq, inArray, or } from 'drizzle-orm';
+import { db } from '../db/index.ts';
+import {
+  calendarEvents,
+  classMembers,
+  classes,
+  communityEventParticipants,
+  communityEvents,
+  exams,
+  friendships,
+  grades,
+  groupMembers,
+  noteShares,
+  notes,
+  notifications,
+  profiles,
+  studyGroups,
+  subjects,
+  tasks,
+  userBlocks,
+  classScheduleEntries,
+} from '../db/schema.ts';
+import { requireAuth, requireOnboarded, type AuthRequest } from '../middleware/auth.ts';
+import { awardXpAndEvaluate } from '../services/gamification.ts';
+import { signAttachmentUrlIfNeeded } from '../services/growth.ts';
+import { broadcastToUsers } from '../services/realtime.ts';
+
+const router = Router();
+router.use(requireAuth, requireOnboarded);
+
+// ==================== SUBJECTS ====================
+router.get('/subjects', async (req: AuthRequest, res) => {
+  try {
+    const userId = req.profile!.id;
+    const rows = await db
+      .select()
+      .from(subjects)
+      .where(eq(subjects.userId, userId))
+      .orderBy(subjects.name);
+    res.json({ subjects: rows });
+  } catch (error) {
+    console.error('GET /subjects error:', error);
+    res.status(500).json({ error: 'No se pudieron obtener las asignaturas.' });
+  }
+});
+
+router.get('/subjects/teachers', async (req: AuthRequest, res) => {
+  try {
+    const userId = req.profile!.id;
+    const [subRows, schedRows] = await Promise.all([
+      db.select({ teacher: subjects.teacher }).from(subjects).where(eq(subjects.userId, userId)),
+      db
+        .select({ teacher: classScheduleEntries.teacher })
+        .from(classScheduleEntries)
+        .where(eq(classScheduleEntries.userId, userId)),
+    ]);
+
+    const teacherSet = new Set<string>();
+    for (const r of subRows) {
+      const t = (r.teacher || '').trim();
+      if (t) teacherSet.add(t);
+    }
+    for (const r of schedRows) {
+      const t = (r.teacher || '').trim();
+      if (t) teacherSet.add(t);
+    }
+
+    const uniqueTeachers = Array.from(teacherSet).sort((a, b) => a.localeCompare(b, 'es'));
+    res.json({ teachers: uniqueTeachers });
+  } catch (error) {
+    console.error('GET /subjects/teachers error:', error);
+    res.status(500).json({ error: 'No se pudieron obtener los profesores registrados.' });
+  }
+});
+
+router.post('/subjects', async (req: AuthRequest, res) => {
+  try {
+    const userId = req.profile!.id;
+    const name = String(req.body.name || '').trim();
+    const color = String(req.body.color || '#2563EB').trim();
+    const teacher = String(req.body.teacher || '').trim();
+    const classroom = String(req.body.classroom || '').trim();
+    const description = String(req.body.description || '').trim();
+
+    if (!name) {
+      return res.status(400).json({ error: 'El nombre de la asignatura es obligatorio.' });
+    }
+
+    const [created] = await db
+      .insert(subjects)
+      .values({ userId, name, color, teacher, classroom, description })
+      .returning();
+    res.status(201).json({ subject: created });
+  } catch (error) {
+    console.error('POST /subjects error:', error);
+    res.status(500).json({ error: 'No se pudo crear la asignatura.' });
+  }
+});
+
+router.patch('/subjects/:id', async (req: AuthRequest, res) => {
+  try {
+    const userId = req.profile!.id;
+    const { id } = req.params;
+    const name = req.body.name !== undefined ? String(req.body.name).trim() : undefined;
+    const color = req.body.color !== undefined ? String(req.body.color).trim() : undefined;
+    const teacher = req.body.teacher !== undefined ? String(req.body.teacher).trim() : undefined;
+    const classroom = req.body.classroom !== undefined ? String(req.body.classroom).trim() : undefined;
+    const description =
+      req.body.description !== undefined ? String(req.body.description).trim() : undefined;
+
+    if (name !== undefined && !name) {
+      return res.status(400).json({ error: 'El nombre no puede estar vacío.' });
+    }
+
+    const [updated] = await db
+      .update(subjects)
+      .set({
+        ...(name !== undefined ? { name } : {}),
+        ...(color !== undefined ? { color } : {}),
+        ...(teacher !== undefined ? { teacher } : {}),
+        ...(classroom !== undefined ? { classroom } : {}),
+        ...(description !== undefined ? { description } : {}),
+        updatedAt: new Date(),
+      })
+      .where(and(eq(subjects.id, id), eq(subjects.userId, userId)))
+      .returning();
+
+    if (!updated) return res.status(404).json({ error: 'Asignatura no encontrada.' });
+
+    // Propagate updates to linked class schedule entries if name, color, teacher, or classroom changed
+    const scheduleUpdatePayload: Record<string, unknown> = {};
+    if (name !== undefined) scheduleUpdatePayload.subjectName = name;
+    if (color !== undefined) scheduleUpdatePayload.color = color;
+    if (teacher !== undefined) scheduleUpdatePayload.teacher = teacher;
+    if (classroom !== undefined) scheduleUpdatePayload.classroom = classroom;
+
+    if (Object.keys(scheduleUpdatePayload).length > 0) {
+      await db
+        .update(classScheduleEntries)
+        .set({
+          ...scheduleUpdatePayload,
+          updatedAt: new Date(),
+        })
+        .where(and(eq(classScheduleEntries.subjectId, id), eq(classScheduleEntries.userId, userId)));
+    }
+
+    res.json({ subject: updated });
+  } catch (error) {
+    console.error('PATCH /subjects error:', error);
+    res.status(500).json({ error: 'No se pudo actualizar la asignatura.' });
+  }
+});
+
+router.delete('/subjects/:id', async (req: AuthRequest, res) => {
+  try {
+    const userId = req.profile!.id;
+    const [deleted] = await db
+      .delete(subjects)
+      .where(and(eq(subjects.id, req.params.id), eq(subjects.userId, userId)))
+      .returning();
+    if (!deleted) return res.status(404).json({ error: 'Asignatura no encontrada.' });
+    res.json({ deletedId: deleted.id });
+  } catch (error) {
+    console.error('DELETE /subjects error:', error);
+    res.status(500).json({ error: 'No se pudo eliminar la asignatura.' });
+  }
+});
+
+// ==================== TASKS ====================
+router.get('/tasks', async (req: AuthRequest, res) => {
+  try {
+    const userId = req.profile!.id;
+    const rows = await db
+      .select()
+      .from(tasks)
+      .where(eq(tasks.userId, userId))
+      .orderBy(desc(tasks.createdAt));
+    res.json({ tasks: rows });
+  } catch (error) {
+    console.error('GET /tasks error:', error);
+    res.status(500).json({ error: 'No se pudieron obtener las tareas.' });
+  }
+});
+
+router.post('/tasks', async (req: AuthRequest, res) => {
+  try {
+    const userId = req.profile!.id;
+    const title = String(req.body.title || '').trim();
+    const description = String(req.body.description || '').trim();
+    const subjectId = req.body.subjectId ? String(req.body.subjectId) : null;
+    const dueDate = req.body.dueDate ? new Date(req.body.dueDate) : null;
+    const priority = ['LOW', 'MEDIUM', 'HIGH'].includes(req.body.priority)
+      ? req.body.priority
+      : 'MEDIUM';
+    const status = ['PENDING', 'IN_PROGRESS', 'COMPLETED'].includes(req.body.status)
+      ? req.body.status
+      : 'PENDING';
+
+    if (!title) return res.status(400).json({ error: 'El título de la tarea es obligatorio.' });
+
+    const [created] = await db
+      .insert(tasks)
+      .values({
+        userId,
+        subjectId,
+        title,
+        description,
+        dueDate,
+        priority,
+        status,
+        completedAt: status === 'COMPLETED' ? new Date() : null,
+        xpAwarded: status === 'COMPLETED',
+      })
+      .returning();
+
+    let reward = null;
+    if (status === 'COMPLETED') {
+      reward = await awardXpAndEvaluate(userId, {
+        amount: 20,
+        sourceType: 'TASK',
+        sourceId: created.id,
+        description: `Tarea completada: ${created.title}`,
+        missionActionType: 'COMPLETE_TASK',
+      });
+    }
+
+    res.status(201).json({ task: created, reward });
+  } catch (error) {
+    console.error('POST /tasks error:', error);
+    res.status(500).json({ error: 'No se pudo crear la tarea.' });
+  }
+});
+
+router.patch('/tasks/:id', async (req: AuthRequest, res) => {
+  try {
+    const userId = req.profile!.id;
+    const [existing] = await db
+      .select()
+      .from(tasks)
+      .where(and(eq(tasks.id, req.params.id), eq(tasks.userId, userId)))
+      .limit(1);
+
+    if (!existing) return res.status(404).json({ error: 'Tarea no encontrada.' });
+
+    const nextStatus =
+      req.body.status && ['PENDING', 'IN_PROGRESS', 'COMPLETED'].includes(req.body.status)
+        ? req.body.status
+        : existing.status;
+
+    const becomingCompleted = nextStatus === 'COMPLETED' && !existing.xpAwarded;
+
+    const [updated] = await db
+      .update(tasks)
+      .set({
+        ...(req.body.title !== undefined ? { title: String(req.body.title).trim() } : {}),
+        ...(req.body.description !== undefined
+          ? { description: String(req.body.description).trim() }
+          : {}),
+        ...(req.body.subjectId !== undefined ? { subjectId: req.body.subjectId || null } : {}),
+        ...(req.body.dueDate !== undefined
+          ? { dueDate: req.body.dueDate ? new Date(req.body.dueDate) : null }
+          : {}),
+        ...(req.body.priority !== undefined && ['LOW', 'MEDIUM', 'HIGH'].includes(req.body.priority)
+          ? { priority: req.body.priority }
+          : {}),
+        status: nextStatus,
+        completedAt:
+          nextStatus === 'COMPLETED' ? existing.completedAt || new Date() : null,
+        xpAwarded: existing.xpAwarded || becomingCompleted,
+        updatedAt: new Date(),
+      })
+      .where(and(eq(tasks.id, req.params.id), eq(tasks.userId, userId)))
+      .returning();
+
+    let reward = null;
+    if (becomingCompleted) {
+      reward = await awardXpAndEvaluate(userId, {
+        amount: 20,
+        sourceType: 'TASK',
+        sourceId: updated.id,
+        description: `Tarea completada: ${updated.title}`,
+        missionActionType: 'COMPLETE_TASK',
+      });
+    }
+
+    res.json({ task: updated, reward });
+  } catch (error) {
+    console.error('PATCH /tasks error:', error);
+    res.status(500).json({ error: 'No se pudo actualizar la tarea.' });
+  }
+});
+
+router.delete('/tasks/:id', async (req: AuthRequest, res) => {
+  try {
+    const userId = req.profile!.id;
+    const [deleted] = await db
+      .delete(tasks)
+      .where(and(eq(tasks.id, req.params.id), eq(tasks.userId, userId)))
+      .returning();
+    if (!deleted) return res.status(404).json({ error: 'Tarea no encontrada.' });
+    res.json({ deletedId: deleted.id });
+  } catch (error) {
+    console.error('DELETE /tasks error:', error);
+    res.status(500).json({ error: 'No se pudo eliminar la tarea.' });
+  }
+});
+
+// ==================== EXAMS ====================
+router.get('/exams', async (req: AuthRequest, res) => {
+  try {
+    const rows = await db
+      .select()
+      .from(exams)
+      .where(eq(exams.userId, req.profile!.id))
+      .orderBy(exams.examDate);
+    res.json({ exams: rows });
+  } catch (error) {
+    console.error('GET /exams error:', error);
+    res.status(500).json({ error: 'No se pudieron obtener los exámenes.' });
+  }
+});
+
+router.post('/exams', async (req: AuthRequest, res) => {
+  try {
+    const title = String(req.body.title || '').trim();
+    const subjectId = req.body.subjectId ? String(req.body.subjectId) : null;
+    const examDate = req.body.examDate ? new Date(req.body.examDate) : null;
+    const examTime = req.body.examTime ? String(req.body.examTime).trim() : null;
+    const description = String(req.body.description || '').trim();
+    const syllabus = String(req.body.syllabus || '').trim();
+    const prepStatus = ['NOT_STARTED', 'IN_PROGRESS', 'READY'].includes(req.body.prepStatus)
+      ? req.body.prepStatus
+      : 'NOT_STARTED';
+
+    if (!title || !examDate || isNaN(examDate.getTime())) {
+      return res.status(400).json({ error: 'El nombre y la fecha del examen son obligatorios.' });
+    }
+
+    const [created] = await db
+      .insert(exams)
+      .values({
+        userId: req.profile!.id,
+        subjectId,
+        title,
+        examDate,
+        examTime,
+        description,
+        syllabus,
+        prepStatus,
+      })
+      .returning();
+
+    res.status(201).json({ exam: created });
+  } catch (error) {
+    console.error('POST /exams error:', error);
+    res.status(500).json({ error: 'No se pudo registrar el examen.' });
+  }
+});
+
+router.patch('/exams/:id', async (req: AuthRequest, res) => {
+  try {
+    const userId = req.profile!.id;
+    const [updated] = await db
+      .update(exams)
+      .set({
+        ...(req.body.title !== undefined ? { title: String(req.body.title).trim() } : {}),
+        ...(req.body.subjectId !== undefined ? { subjectId: req.body.subjectId || null } : {}),
+        ...(req.body.examDate !== undefined ? { examDate: new Date(req.body.examDate) } : {}),
+        ...(req.body.examTime !== undefined ? { examTime: req.body.examTime || null } : {}),
+        ...(req.body.description !== undefined
+          ? { description: String(req.body.description).trim() }
+          : {}),
+        ...(req.body.syllabus !== undefined ? { syllabus: String(req.body.syllabus).trim() } : {}),
+        ...(req.body.prepStatus !== undefined &&
+        ['NOT_STARTED', 'IN_PROGRESS', 'READY'].includes(req.body.prepStatus)
+          ? { prepStatus: req.body.prepStatus }
+          : {}),
+        updatedAt: new Date(),
+      })
+      .where(and(eq(exams.id, req.params.id), eq(exams.userId, userId)))
+      .returning();
+    if (!updated) return res.status(404).json({ error: 'Examen no encontrado.' });
+    res.json({ exam: updated });
+  } catch (error) {
+    console.error('PATCH /exams error:', error);
+    res.status(500).json({ error: 'No se pudo actualizar el examen.' });
+  }
+});
+
+router.delete('/exams/:id', async (req: AuthRequest, res) => {
+  try {
+    const [deleted] = await db
+      .delete(exams)
+      .where(and(eq(exams.id, req.params.id), eq(exams.userId, req.profile!.id)))
+      .returning();
+    if (!deleted) return res.status(404).json({ error: 'Examen no encontrado.' });
+    res.json({ deletedId: deleted.id });
+  } catch (error) {
+    console.error('DELETE /exams error:', error);
+    res.status(500).json({ error: 'No se pudo eliminar el examen.' });
+  }
+});
+
+// ==================== CALENDAR EVENTS ====================
+router.get('/calendar', async (req: AuthRequest, res) => {
+  try {
+    const userId = req.profile!.id;
+    const [eventsRows, tasksRows, examsRows, myParticipations] = await Promise.all([
+      db.select().from(calendarEvents).where(eq(calendarEvents.userId, userId)),
+      db.select().from(tasks).where(eq(tasks.userId, userId)),
+      db.select().from(exams).where(eq(exams.userId, userId)),
+      db
+        .select({
+          id: communityEvents.id,
+          title: communityEvents.title,
+          description: communityEvents.description,
+          startsAt: communityEvents.startsAt,
+          endsAt: communityEvents.endsAt,
+          location: communityEvents.location,
+          scopeType: communityEvents.scopeType,
+          rsvpStatus: communityEventParticipants.status,
+        })
+        .from(communityEventParticipants)
+        .innerJoin(communityEvents, eq(communityEventParticipants.eventId, communityEvents.id))
+        .where(eq(communityEventParticipants.userId, userId)),
+    ]);
+
+    res.json({
+      events: eventsRows,
+      tasks: tasksRows.filter((t) => t.dueDate !== null),
+      exams: examsRows,
+      communityEvents: myParticipations.filter((e) => e.rsvpStatus === 'GOING' || e.rsvpStatus === 'MAYBE'),
+    });
+  } catch (error) {
+    console.error('GET /calendar error:', error);
+    res.status(500).json({ error: 'No se pudo cargar el calendario.' });
+  }
+});
+
+router.post('/calendar-events', async (req: AuthRequest, res) => {
+  try {
+    const userId = req.profile!.id;
+    const title = String(req.body.title || '').trim();
+    const description = String(req.body.description || '').trim();
+    const subjectId = req.body.subjectId ? String(req.body.subjectId) : null;
+    const eventType = ['PERSONAL', 'STUDY', 'OTHER'].includes(req.body.eventType)
+      ? req.body.eventType
+      : 'PERSONAL';
+    const startAt = req.body.startAt ? new Date(req.body.startAt) : null;
+    const endAt = req.body.endAt ? new Date(req.body.endAt) : null;
+    const allDay = Boolean(req.body.allDay);
+
+    if (!title || !startAt || isNaN(startAt.getTime())) {
+      return res.status(400).json({ error: 'El título y la fecha de inicio son obligatorios.' });
+    }
+
+    const [created] = await db
+      .insert(calendarEvents)
+      .values({ userId, subjectId, title, description, eventType, startAt, endAt, allDay })
+      .returning();
+
+    const reward = await awardXpAndEvaluate(userId, {
+      amount: 10,
+      sourceType: 'EVENT',
+      sourceId: created.id,
+      description: `Evento planificado: ${created.title}`,
+      missionActionType: 'ORGANIZE_CALENDAR',
+    });
+
+    res.status(201).json({ event: created, reward });
+  } catch (error) {
+    console.error('POST /calendar-events error:', error);
+    res.status(500).json({ error: 'No se pudo crear el evento.' });
+  }
+});
+
+router.delete('/calendar-events/:id', async (req: AuthRequest, res) => {
+  try {
+    const [deleted] = await db
+      .delete(calendarEvents)
+      .where(and(eq(calendarEvents.id, req.params.id), eq(calendarEvents.userId, req.profile!.id)))
+      .returning();
+    if (!deleted) return res.status(404).json({ error: 'Evento no encontrado.' });
+    res.json({ deletedId: deleted.id });
+  } catch (error) {
+    console.error('DELETE /calendar-events error:', error);
+    res.status(500).json({ error: 'No se pudo eliminar el evento.' });
+  }
+});
+
+// ==================== NOTES & SHARING ====================
+router.get('/notes', async (req: AuthRequest, res) => {
+  try {
+    const userId = req.profile!.id;
+    const [rows, shareRows] = await Promise.all([
+      db.select().from(notes).where(eq(notes.userId, userId)).orderBy(desc(notes.updatedAt)),
+      db.select({ noteId: noteShares.noteId }).from(noteShares).where(eq(noteShares.ownerId, userId)),
+    ]);
+
+    const shareCountMap = new Map<string, number>();
+    for (const s of shareRows) {
+      shareCountMap.set(s.noteId, (shareCountMap.get(s.noteId) || 0) + 1);
+    }
+
+    res.json({
+      notes: rows.map((n) => ({
+        ...n,
+        attachmentUrl: signAttachmentUrlIfNeeded(n.attachmentUrl),
+        shareCount: shareCountMap.get(n.id) || 0,
+      })),
+    });
+  } catch (error) {
+    console.error('GET /notes error:', error);
+    res.status(500).json({ error: 'No se pudieron cargar los apuntes.' });
+  }
+});
+
+router.get('/notes/shared-with-me', async (req: AuthRequest, res) => {
+  try {
+    const userId = req.profile!.id;
+    const [myGroups, myClasses, blocks] = await Promise.all([
+      db.select({ groupId: groupMembers.groupId }).from(groupMembers).where(eq(groupMembers.userId, userId)),
+      db.select({ classId: classMembers.classId }).from(classMembers).where(eq(classMembers.userId, userId)),
+      db.select().from(userBlocks).where(or(eq(userBlocks.blockerId, userId), eq(userBlocks.blockedId, userId))),
+    ]);
+
+    const blockedIds = new Set(blocks.map((b) => (b.blockerId === userId ? b.blockedId : b.blockerId)));
+    const groupIds = myGroups.map((g) => g.groupId);
+    const classIds = myClasses.map((c) => c.classId);
+
+    const conditions = [and(eq(noteShares.shareTargetType, 'USER'), eq(noteShares.targetId, userId))];
+    if (groupIds.length > 0) {
+      conditions.push(and(eq(noteShares.shareTargetType, 'GROUP'), inArray(noteShares.targetId, groupIds)));
+    }
+    if (classIds.length > 0) {
+      conditions.push(and(eq(noteShares.shareTargetType, 'CLASS'), inArray(noteShares.targetId, classIds)));
+    }
+
+    const matchingShares = await db
+      .select()
+      .from(noteShares)
+      .where(or(...conditions));
+
+    if (matchingShares.length === 0) {
+      return res.json({ sharedNotes: [] });
+    }
+
+    const noteIds = Array.from(new Set(matchingShares.map((s) => s.noteId)));
+    const noteRows = await db
+      .select()
+      .from(notes)
+      .where(and(inArray(notes.id, noteIds), eq(notes.visibility, 'SHARED')))
+      .orderBy(desc(notes.updatedAt));
+
+    const visibleNotes = noteRows.filter((n) => n.userId !== userId && !blockedIds.has(n.userId));
+    if (visibleNotes.length === 0) return res.json({ sharedNotes: [] });
+
+    const ownerIds = Array.from(new Set(visibleNotes.map((n) => n.userId)));
+    const subjectIds = Array.from(new Set(visibleNotes.map((n) => n.subjectId).filter(Boolean) as string[]));
+
+    const [ownerRows, subjectRows] = await Promise.all([
+      db
+        .select({
+          id: profiles.id,
+          displayName: profiles.displayName,
+          username: profiles.username,
+          avatarUrl: profiles.avatarUrl,
+        })
+        .from(profiles)
+        .where(inArray(profiles.id, ownerIds)),
+      subjectIds.length > 0
+        ? db.select({ id: subjects.id, name: subjects.name }).from(subjects).where(inArray(subjects.id, subjectIds))
+        : [],
+    ]);
+
+    const ownerMap = new Map(ownerRows.map((o) => [o.id, o]));
+    const subjectMap = new Map(subjectRows.map((s) => [s.id, s.name]));
+
+    res.json({
+      sharedNotes: visibleNotes.map((n) => {
+        const sharesForNote = matchingShares.filter((s) => s.noteId === n.id);
+        const allowDownload = sharesForNote.some((s) => s.permission === 'DOWNLOAD');
+        return {
+          id: n.id,
+          title: n.title,
+          content: n.content,
+          category: n.category,
+          subjectName: n.subjectId ? subjectMap.get(n.subjectId) || null : null,
+          attachmentUrl: allowDownload ? signAttachmentUrlIfNeeded(n.attachmentUrl) : null,
+          attachmentName: n.attachmentName,
+          permission: allowDownload ? 'DOWNLOAD' : 'READ_ONLY',
+          owner: ownerMap.get(n.userId) || null,
+          updatedAt: n.updatedAt,
+        };
+      }),
+    });
+  } catch (error) {
+    console.error('GET /notes/shared-with-me error:', error);
+    res.status(500).json({ error: 'No se pudieron cargar los apuntes compartidos.' });
+  }
+});
+
+router.get('/notes/:id/shares', async (req: AuthRequest, res) => {
+  try {
+    const userId = req.profile!.id;
+    const [note] = await db
+      .select()
+      .from(notes)
+      .where(and(eq(notes.id, req.params.id), eq(notes.userId, userId)))
+      .limit(1);
+    if (!note) return res.status(404).json({ error: 'Apunte no encontrado.' });
+
+    const shares = await db.select().from(noteShares).where(eq(noteShares.noteId, note.id));
+    const userTargets = shares.filter((s) => s.shareTargetType === 'USER').map((s) => s.targetId);
+    const groupTargets = shares.filter((s) => s.shareTargetType === 'GROUP').map((s) => s.targetId);
+    const classTargets = shares.filter((s) => s.shareTargetType === 'CLASS').map((s) => s.targetId);
+
+    const [uRows, gRows, cRows] = await Promise.all([
+      userTargets.length > 0
+        ? db.select({ id: profiles.id, name: profiles.displayName }).from(profiles).where(inArray(profiles.id, userTargets))
+        : [],
+      groupTargets.length > 0
+        ? db.select({ id: studyGroups.id, name: studyGroups.name }).from(studyGroups).where(inArray(studyGroups.id, groupTargets))
+        : [],
+      classTargets.length > 0
+        ? db.select({ id: classes.id, name: classes.name }).from(classes).where(inArray(classes.id, classTargets))
+        : [],
+    ]);
+
+    const nameMap = new Map<string, string>([
+      ...uRows.map((r) => [r.id, r.name] as [string, string]),
+      ...gRows.map((r) => [r.id, r.name] as [string, string]),
+      ...cRows.map((r) => [r.id, r.name] as [string, string]),
+    ]);
+
+    res.json({
+      visibility: note.visibility,
+      shares: shares.map((s) => ({
+        ...s,
+        targetName: nameMap.get(s.targetId) || 'Destinatario',
+      })),
+    });
+  } catch (error) {
+    console.error('GET /notes/:id/shares error:', error);
+    res.status(500).json({ error: 'No se pudieron obtener los permisos del apunte.' });
+  }
+});
+
+router.post('/notes/:id/shares', async (req: AuthRequest, res) => {
+  try {
+    const userId = req.profile!.id;
+    const shareTargetType = String(req.body.shareTargetType || '').toUpperCase();
+    const targetId = String(req.body.targetId || '');
+    const permission = req.body.permission === 'DOWNLOAD' ? 'DOWNLOAD' : 'READ_ONLY';
+
+    if (!['USER', 'GROUP', 'CLASS'].includes(shareTargetType) || !targetId) {
+      return res.status(400).json({ error: 'Destinatario de compartición inválido.' });
+    }
+
+    const [note] = await db
+      .select()
+      .from(notes)
+      .where(and(eq(notes.id, req.params.id), eq(notes.userId, userId)))
+      .limit(1);
+    if (!note) return res.status(404).json({ error: 'Apunte no encontrado.' });
+
+    let notifyIds: string[] = [];
+    if (shareTargetType === 'USER') {
+      if (targetId === userId) return res.status(400).json({ error: 'Ya eres el propietario.' });
+      const [friend] = await db
+        .select()
+        .from(friendships)
+        .where(
+          and(
+            eq(friendships.status, 'ACCEPTED'),
+            or(
+              and(eq(friendships.requesterId, userId), eq(friendships.addresseeId, targetId)),
+              and(eq(friendships.requesterId, targetId), eq(friendships.addresseeId, userId))
+            )
+          )
+        )
+        .limit(1);
+      if (!friend) return res.status(403).json({ error: 'Solo puedes compartir directamente con amigos aceptados.' });
+      notifyIds = [targetId];
+    } else if (shareTargetType === 'GROUP') {
+      const mems = await db
+        .select({ userId: groupMembers.userId })
+        .from(groupMembers)
+        .where(eq(groupMembers.groupId, targetId));
+      if (!mems.some((m) => m.userId === userId)) {
+        return res.status(403).json({ error: 'No perteneces a este grupo.' });
+      }
+      notifyIds = mems.map((m) => m.userId).filter((id) => id !== userId);
+    } else {
+      const mems = await db
+        .select({ userId: classMembers.userId })
+        .from(classMembers)
+        .where(eq(classMembers.classId, targetId));
+      if (!mems.some((m) => m.userId === userId)) {
+        return res.status(403).json({ error: 'No perteneces a esta clase.' });
+      }
+      notifyIds = mems.map((m) => m.userId).filter((id) => id !== userId);
+    }
+
+    const [share] = await db
+      .insert(noteShares)
+      .values({ noteId: note.id, ownerId: userId, shareTargetType, targetId, permission })
+      .onConflictDoUpdate({
+        target: [noteShares.noteId, noteShares.shareTargetType, noteShares.targetId],
+        set: { permission },
+      })
+      .returning();
+
+    await db
+      .update(notes)
+      .set({ visibility: 'SHARED', updatedAt: new Date() })
+      .where(eq(notes.id, note.id));
+
+    if (notifyIds.length > 0) {
+      await db.insert(notifications).values(
+        notifyIds.map((uid) => ({
+          userId: uid,
+          type: 'NOTE_SHARED',
+          title: 'Apunte compartido contigo',
+          body: `${req.profile!.displayName} compartió "${note.title}".`,
+          linkPath: '/academic',
+        }))
+      );
+      broadcastToUsers(notifyIds, { type: 'notification:new', payload: { refresh: true } });
+    }
+
+    res.status(201).json({ share });
+  } catch (error) {
+    console.error('POST /notes/:id/shares error:', error);
+    res.status(500).json({ error: 'No se pudo compartir el apunte.' });
+  }
+});
+
+router.delete('/notes/:id/shares/:shareId', async (req: AuthRequest, res) => {
+  try {
+    const userId = req.profile!.id;
+    const [deleted] = await db
+      .delete(noteShares)
+      .where(
+        and(
+          eq(noteShares.id, req.params.shareId),
+          eq(noteShares.noteId, req.params.id),
+          eq(noteShares.ownerId, userId)
+        )
+      )
+      .returning();
+
+    if (!deleted) return res.status(404).json({ error: 'Permiso no encontrado.' });
+
+    const remaining = await db
+      .select({ id: noteShares.id })
+      .from(noteShares)
+      .where(eq(noteShares.noteId, req.params.id))
+      .limit(1);
+
+    if (remaining.length === 0) {
+      await db
+        .update(notes)
+        .set({ visibility: 'PRIVATE', updatedAt: new Date() })
+        .where(and(eq(notes.id, req.params.id), eq(notes.userId, userId)));
+    }
+
+    res.json({ deletedId: deleted.id, visibility: remaining.length === 0 ? 'PRIVATE' : 'SHARED' });
+  } catch (error) {
+    console.error('DELETE /notes/:id/shares/:shareId error:', error);
+    res.status(500).json({ error: 'No se pudo revocar el acceso.' });
+  }
+});
+
+router.post('/notes', async (req: AuthRequest, res) => {
+  try {
+    const userId = req.profile!.id;
+    const title = String(req.body.title || '').trim();
+    const content = String(req.body.content || '');
+    const category = String(req.body.category || 'General').trim() || 'General';
+    const subjectId = req.body.subjectId ? String(req.body.subjectId) : null;
+    const attachmentUrl = req.body.attachmentUrl ? String(req.body.attachmentUrl) : null;
+    const attachmentName = req.body.attachmentName ? String(req.body.attachmentName) : null;
+
+    if (!title) return res.status(400).json({ error: 'El título del apunte es obligatorio.' });
+
+    const [created] = await db
+      .insert(notes)
+      .values({ userId, subjectId, title, content, category, attachmentUrl, attachmentName })
+      .returning();
+
+    const reward = await awardXpAndEvaluate(userId, {
+      amount: 15,
+      sourceType: 'NOTE',
+      sourceId: created.id,
+      description: `Apunte guardado: ${created.title}`,
+      missionActionType: 'CREATE_NOTE',
+    });
+
+    res.status(201).json({ note: created, reward });
+  } catch (error) {
+    console.error('POST /notes error:', error);
+    res.status(500).json({ error: 'No se pudo guardar el apunte.' });
+  }
+});
+
+router.patch('/notes/:id', async (req: AuthRequest, res) => {
+  try {
+    const userId = req.profile!.id;
+    const [updated] = await db
+      .update(notes)
+      .set({
+        ...(req.body.title !== undefined ? { title: String(req.body.title).trim() } : {}),
+        ...(req.body.content !== undefined ? { content: String(req.body.content) } : {}),
+        ...(req.body.category !== undefined ? { category: String(req.body.category).trim() } : {}),
+        ...(req.body.subjectId !== undefined ? { subjectId: req.body.subjectId || null } : {}),
+        ...(req.body.attachmentUrl !== undefined
+          ? { attachmentUrl: req.body.attachmentUrl || null }
+          : {}),
+        ...(req.body.attachmentName !== undefined
+          ? { attachmentName: req.body.attachmentName || null }
+          : {}),
+        updatedAt: new Date(),
+      })
+      .where(and(eq(notes.id, req.params.id), eq(notes.userId, userId)))
+      .returning();
+
+    if (!updated) return res.status(404).json({ error: 'Apunte no encontrado.' });
+    res.json({ note: updated });
+  } catch (error) {
+    console.error('PATCH /notes error:', error);
+    res.status(500).json({ error: 'No se pudo actualizar el apunte.' });
+  }
+});
+
+router.delete('/notes/:id', async (req: AuthRequest, res) => {
+  try {
+    const [deleted] = await db
+      .delete(notes)
+      .where(and(eq(notes.id, req.params.id), eq(notes.userId, req.profile!.id)))
+      .returning();
+    if (!deleted) return res.status(404).json({ error: 'Apunte no encontrado.' });
+    res.json({ deletedId: deleted.id });
+  } catch (error) {
+    console.error('DELETE /notes error:', error);
+    res.status(500).json({ error: 'No se pudo eliminar el apunte.' });
+  }
+});
+
+// ==================== GRADES ====================
+router.get('/grades', async (req: AuthRequest, res) => {
+  try {
+    const userId = req.profile!.id;
+    const [gradeRows, subjectRows] = await Promise.all([
+      db.select().from(grades).where(eq(grades.userId, userId)).orderBy(grades.gradedAt),
+      db.select().from(subjects).where(eq(subjects.userId, userId)),
+    ]);
+
+    const subjectMap = new Map(subjectRows.map((s) => [s.id, s]));
+
+    // Real per-subject averages normalized to 10
+    const bySubject = subjectRows.map((subj) => {
+      const subGrades = gradeRows.filter((g) => g.subjectId === subj.id);
+      const avg =
+        subGrades.length > 0
+          ? Number(
+              (
+                subGrades.reduce((acc, g) => acc + (g.score / Math.max(0.01, g.maxScore)) * 10, 0) /
+                subGrades.length
+              ).toFixed(2)
+            )
+          : null;
+      return {
+        subject: subj,
+        count: subGrades.length,
+        averageOnTen: avg,
+      };
+    });
+
+    const overallAverage =
+      gradeRows.length > 0
+        ? Number(
+            (
+              gradeRows.reduce((acc, g) => acc + (g.score / Math.max(0.01, g.maxScore)) * 10, 0) /
+              gradeRows.length
+            ).toFixed(2)
+          )
+        : null;
+
+    res.json({
+      grades: gradeRows.map((g) => ({
+        ...g,
+        subject: subjectMap.get(g.subjectId) || null,
+      })),
+      bySubject,
+      overallAverage,
+    });
+  } catch (error) {
+    console.error('GET /grades error:', error);
+    res.status(500).json({ error: 'No se pudieron obtener las calificaciones.' });
+  }
+});
+
+router.post('/grades', async (req: AuthRequest, res) => {
+  try {
+    const userId = req.profile!.id;
+    const subjectId = String(req.body.subjectId || '');
+    const assessmentName = String(req.body.assessmentName || '').trim();
+    const score = Number(req.body.score);
+    const maxScore = Number(req.body.maxScore || 10);
+    const gradedAt = req.body.gradedAt ? new Date(req.body.gradedAt) : new Date();
+    const comment = String(req.body.comment || '').trim();
+
+    if (!subjectId || !assessmentName || isNaN(score) || isNaN(maxScore) || maxScore <= 0 || score < 0 || score > maxScore) {
+      return res.status(400).json({ error: 'Revisa los datos de la calificación y la nota máxima.' });
+    }
+
+    const [subj] = await db
+      .select()
+      .from(subjects)
+      .where(and(eq(subjects.id, subjectId), eq(subjects.userId, userId)))
+      .limit(1);
+
+    if (!subj) return res.status(404).json({ error: 'Asignatura no encontrada.' });
+
+    const [created] = await db
+      .insert(grades)
+      .values({ userId, subjectId, assessmentName, score, maxScore, gradedAt, comment })
+      .returning();
+
+    const reward = await awardXpAndEvaluate(userId, {
+      amount: 10,
+      sourceType: 'GRADE',
+      sourceId: created.id,
+      description: `Nota registrada: ${created.assessmentName}`,
+      missionActionType: 'RECORD_GRADE',
+    });
+
+    res.status(201).json({ grade: created, reward });
+  } catch (error) {
+    console.error('POST /grades error:', error);
+    res.status(500).json({ error: 'No se pudo registrar la calificación.' });
+  }
+});
+
+router.delete('/grades/:id', async (req: AuthRequest, res) => {
+  try {
+    const [deleted] = await db
+      .delete(grades)
+      .where(and(eq(grades.id, req.params.id), eq(grades.userId, req.profile!.id)))
+      .returning();
+    if (!deleted) return res.status(404).json({ error: 'Calificación no encontrada.' });
+    res.json({ deletedId: deleted.id });
+  } catch (error) {
+    console.error('DELETE /grades error:', error);
+    res.status(500).json({ error: 'No se pudo eliminar la calificación.' });
+  }
+});
+
+// ==================== ANALYTICS ====================
+router.get('/analytics', async (req: AuthRequest, res) => {
+  try {
+    const userId = req.profile!.id;
+    const [taskRows, subjectRows, gradeRows, noteRows, examRows] = await Promise.all([
+      db.select().from(tasks).where(eq(tasks.userId, userId)),
+      db.select().from(subjects).where(eq(subjects.userId, userId)),
+      db.select().from(grades).where(eq(grades.userId, userId)).orderBy(grades.gradedAt),
+      db.select().from(notes).where(eq(notes.userId, userId)),
+      db.select().from(exams).where(eq(exams.userId, userId)),
+    ]);
+
+    const completedTasks = taskRows.filter((t) => t.status === 'COMPLETED').length;
+    const inProgressTasks = taskRows.filter((t) => t.status === 'IN_PROGRESS').length;
+    const pendingTasks = taskRows.filter((t) => t.status === 'PENDING').length;
+    const totalTasks = taskRows.length;
+    const completionRate = totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 100) : 0;
+
+    const subjectProgress = subjectRows.map((subj) => {
+      const sTasks = taskRows.filter((t) => t.subjectId === subj.id);
+      const sCompleted = sTasks.filter((t) => t.status === 'COMPLETED').length;
+      const sNotes = noteRows.filter((n) => n.subjectId === subj.id).length;
+      const sGrades = gradeRows.filter((g) => g.subjectId === subj.id);
+      const avg =
+        sGrades.length > 0
+          ? Number(
+              (
+                sGrades.reduce((acc, g) => acc + (g.score / Math.max(0.01, g.maxScore)) * 10, 0) /
+                sGrades.length
+              ).toFixed(2)
+            )
+          : null;
+
+      return {
+        id: subj.id,
+        name: subj.name,
+        color: subj.color,
+        totalTasks: sTasks.length,
+        completedTasks: sCompleted,
+        notesCount: sNotes,
+        averageOnTen: avg,
+      };
+    });
+
+    const gradeEvolution = gradeRows.map((g) => ({
+      id: g.id,
+      label: g.assessmentName,
+      date: g.gradedAt,
+      scoreOnTen: Number(((g.score / Math.max(0.01, g.maxScore)) * 10).toFixed(2)),
+    }));
+
+    res.json({
+      tasks: {
+        total: totalTasks,
+        completed: completedTasks,
+        inProgress: inProgressTasks,
+        pending: pendingTasks,
+        completionRate,
+      },
+      notesCount: noteRows.length,
+      examsCount: examRows.length,
+      subjectProgress,
+      gradeEvolution,
+    });
+  } catch (error) {
+    console.error('GET /analytics error:', error);
+    res.status(500).json({ error: 'No se pudieron calcular las estadísticas académicas.' });
+  }
+});
+
+export default router;

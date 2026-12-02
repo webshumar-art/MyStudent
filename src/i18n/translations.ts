@@ -1,0 +1,78 @@
+export type Locale = 'es' | 'en';
+
+export const translations = {
+  es: {
+    appName: 'MyStudent',
+    nav: {
+      dashboard: 'Inicio',
+      ai: 'MyStudent AI',
+      academic: 'Académico',
+      schedule: 'Horario',
+      study: 'Estudio',
+      reminders: 'Recordatorios',
+      classes: 'Clases',
+      social: 'Comunidad',
+      messages: 'Mensajes',
+      gamification: 'Progreso',
+      sanctuary3d: 'Estudio 3D',
+      academy: 'Academia',
+      legal: 'Legal y privacidad',
+      support: 'Soporte',
+      recruitment: 'Postulaciones',
+      analytics: 'Analíticas',
+      admin: 'Centro de Control',
+    },
+    common: {
+      loading: 'Cargando datos...',
+      save: 'Guardar',
+      cancel: 'Cancelar',
+      delete: 'Eliminar',
+      edit: 'Editar',
+      create: 'Crear',
+      search: 'Buscar...',
+      noData: 'Sin información disponible',
+      errorGeneric: 'Ha ocurrido un error inesperado.',
+      retry: 'Reintentar',
+      logout: 'Cerrar sesión',
+    },
+  },
+  en: {
+    appName: 'MyStudent',
+    nav: {
+      dashboard: 'Dashboard',
+      ai: 'MyStudent AI',
+      academic: 'Academic',
+      schedule: 'Schedule',
+      study: 'Study Tracker',
+      reminders: 'Reminders',
+      classes: 'Classes',
+      social: 'Community',
+      messages: 'Messages',
+      gamification: 'Progress',
+      sanctuary3d: '3D Study',
+      academy: 'Academy',
+      legal: 'Legal & Privacy',
+      support: 'Support',
+      recruitment: 'Staff Recruitment',
+      analytics: 'Analytics',
+      admin: 'Control Center',
+    },
+    common: {
+      loading: 'Loading...',
+      save: 'Save',
+      cancel: 'Cancel',
+      delete: 'Delete',
+      edit: 'Edit',
+      create: 'Create',
+      search: 'Search...',
+      noData: 'No data available',
+      errorGeneric: 'An unexpected error occurred.',
+      retry: 'Retry',
+      logout: 'Sign out',
+    },
+  },
+} as const;
+
+export function useT(locale: string) {
+  return locale === 'en' ? translations.en : translations.es;
+}

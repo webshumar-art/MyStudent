@@ -1,0 +1,211 @@
+import { Router } from 'express';
+import { and, asc, count, desc, eq, gte, inArray, ne } from 'drizzle-orm';
+import { db } from '../db/index.ts';
+import {
+  calendarEvents,
+  classMembers,
+  classScheduleEntries,
+  conversationMembers,
+  exams,
+  grades,
+  groupMembers,
+  missions,
+  notifications,
+  reminders,
+  studySessions,
+  subjects,
+  tasks,
+  userMissions,
+  xpTransactions,
+} from '../db/schema.ts';
+import { requireAuth, requireOnboarded, type AuthRequest } from '../middleware/auth.ts';
+import { calculateLevelInfo, ensureStructuralCatalogs, getPeriodKeys } from '../services/gamification.ts';
+import { processDueRemindersForUser } from '../services/reminders.ts';
+import { getStudyStatsForUser } from './study.ts';
+
+const router = Router();
+
+router.get('/', requireAuth, requireOnboarded, async (req: AuthRequest, res) => {
+  try {
+    await ensureStructuralCatalogs();
+    const userId = req.profile!.id;
+    await processDueRemindersForUser(userId);
+
+    const rawTz = Number(req.query.tzOffsetMinutes ?? 0);
+    const tzOffsetMinutes = Number.isFinite(rawTz) ? Math.max(-840, Math.min(840, rawTz)) : 0;
+    const now = new Date();
+    const localNow = new Date(now.getTime() - tzOffsetMinutes * 60000);
+    const jsDay = localNow.getUTCDay(); // 0=Sun..6=Sat
+    const todayIsoWeekday = jsDay === 0 ? 7 : jsDay; // 1=Mon..7=Sun
+
+    const [
+      upcomingExams,
+      pendingTasks,
+      completedTasksCountRow,
+      totalTasksCountRow,
+      upcomingEvents,
+      recentXp,
+      allSubjects,
+      allGrades,
+      myClassesRow,
+      myGroupsRow,
+      unreadNotifRow,
+      activeMissions,
+      userMissionRows,
+      todayScheduleRows,
+      activeStudyRows,
+      activeRemindersRow,
+      studyStatsResult,
+    ] = await Promise.all([
+      db
+        .select()
+        .from(exams)
+        .where(and(eq(exams.userId, userId), gte(exams.examDate, now)))
+        .orderBy(exams.examDate)
+        .limit(5),
+      db
+        .select()
+        .from(tasks)
+        .where(and(eq(tasks.userId, userId), ne(tasks.status, 'COMPLETED')))
+        .orderBy(tasks.dueDate)
+        .limit(6),
+      db
+        .select({ value: count() })
+        .from(tasks)
+        .where(and(eq(tasks.userId, userId), eq(tasks.status, 'COMPLETED'))),
+      db.select({ value: count() }).from(tasks).where(eq(tasks.userId, userId)),
+      db
+        .select()
+        .from(calendarEvents)
+        .where(and(eq(calendarEvents.userId, userId), gte(calendarEvents.startAt, now)))
+        .orderBy(calendarEvents.startAt)
+        .limit(5),
+      db
+        .select()
+        .from(xpTransactions)
+        .where(eq(xpTransactions.userId, userId))
+        .orderBy(desc(xpTransactions.createdAt))
+        .limit(6),
+      db.select().from(subjects).where(eq(subjects.userId, userId)),
+      db.select().from(grades).where(eq(grades.userId, userId)),
+      db.select({ value: count() }).from(classMembers).where(eq(classMembers.userId, userId)),
+      db.select({ value: count() }).from(groupMembers).where(eq(groupMembers.userId, userId)),
+      db
+        .select({ value: count() })
+        .from(notifications)
+        .where(and(eq(notifications.userId, userId), eq(notifications.isRead, false))),
+      db.select().from(missions).where(eq(missions.isActive, true)),
+      db.select().from(userMissions).where(eq(userMissions.userId, userId)),
+      db
+        .select()
+        .from(classScheduleEntries)
+        .where(
+          and(
+            eq(classScheduleEntries.userId, userId),
+            eq(classScheduleEntries.dayOfWeek, todayIsoWeekday)
+          )
+        )
+        .orderBy(asc(classScheduleEntries.startTime)),
+      db
+        .select()
+        .from(studySessions)
+        .where(and(eq(studySessions.userId, userId), inArray(studySessions.status, ['ACTIVE', 'PAUSED'])))
+        .limit(1),
+      db
+        .select({ value: count() })
+        .from(reminders)
+        .where(and(eq(reminders.userId, userId), eq(reminders.isActive, true))),
+      getStudyStatsForUser(userId, tzOffsetMinutes),
+    ]);
+
+    const subjectMap = new Map(allSubjects.map((s) => [s.id, s]));
+
+    let averageGrade: number | null = null;
+    if (allGrades.length > 0) {
+      const sum = allGrades.reduce((acc, g) => acc + (g.score / Math.max(0.01, g.maxScore)) * 10, 0);
+      averageGrade = Number((sum / allGrades.length).toFixed(2));
+    }
+
+    const totalTasks = Number(totalTasksCountRow[0]?.value || 0);
+    const completedTasks = Number(completedTasksCountRow[0]?.value || 0);
+    const completionRate = totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 100) : 0;
+
+    const periodKeys = getPeriodKeys(now);
+    const umMap = new Map(userMissionRows.map((um) => [`${um.missionId}:${um.periodKey}`, um]));
+    const formattedMissions = activeMissions.map((m) => {
+      const pKey = periodKeys[m.frequency as keyof typeof periodKeys] || 'SPECIAL';
+      const um = umMap.get(`${m.id}:${pKey}`);
+      return {
+        id: m.id,
+        title: m.title,
+        description: m.description,
+        frequency: m.frequency,
+        targetCount: m.targetCount,
+        xpReward: m.xpReward,
+        progress: um?.progress || 0,
+        completed: Boolean(um?.completedAt),
+      };
+    });
+
+    const myConvs = await db
+      .select()
+      .from(conversationMembers)
+      .where(eq(conversationMembers.userId, userId));
+
+    const openStudy = activeStudyRows[0] || null;
+    const openStudyLiveSeconds = openStudy
+      ? (openStudy.accumulatedSeconds || 0) +
+        (openStudy.status === 'ACTIVE' && openStudy.lastResumedAt
+          ? Math.max(0, Math.floor((now.getTime() - new Date(openStudy.lastResumedAt).getTime()) / 1000))
+          : 0)
+      : 0;
+
+    res.json({
+      levelInfo: calculateLevelInfo(req.profile!.xp),
+      summary: {
+        pendingTasksCount: totalTasks - completedTasks,
+        completedTasksCount: completedTasks,
+        totalTasksCount: totalTasks,
+        completionRate,
+        upcomingExamsCount: upcomingExams.length,
+        subjectsCount: allSubjects.length,
+        averageGrade,
+        classesCount: Number(myClassesRow[0]?.value || 0),
+        groupsCount: Number(myGroupsRow[0]?.value || 0),
+        unreadNotificationsCount: Number(unreadNotifRow[0]?.value || 0),
+        conversationsCount: myConvs.length,
+        studyTodaySeconds: studyStatsResult.stats.todaySeconds,
+        studyWeekSeconds: studyStatsResult.stats.weekSeconds,
+        todayScheduleCount: todayScheduleRows.length,
+        activeRemindersCount: Number(activeRemindersRow[0]?.value || 0),
+      },
+      activeStudySession: openStudy
+        ? {
+            ...openStudy,
+            subject: openStudy.subjectId ? subjectMap.get(openStudy.subjectId) || null : null,
+            liveSeconds: openStudyLiveSeconds,
+          }
+        : null,
+      todaySchedule: todayScheduleRows,
+      upcomingExams: upcomingExams.map((e) => ({
+        ...e,
+        subject: e.subjectId ? subjectMap.get(e.subjectId) || null : null,
+      })),
+      pendingTasks: pendingTasks.map((t) => ({
+        ...t,
+        subject: t.subjectId ? subjectMap.get(t.subjectId) || null : null,
+      })),
+      upcomingEvents: upcomingEvents.map((ev) => ({
+        ...ev,
+        subject: ev.subjectId ? subjectMap.get(ev.subjectId) || null : null,
+      })),
+      recentActivity: recentXp,
+      missions: formattedMissions.slice(0, 4),
+    });
+  } catch (error) {
+    console.error('Dashboard error:', error);
+    res.status(500).json({ error: 'No se pudo cargar el resumen del dashboard.' });
+  }
+});
+
+export default router;

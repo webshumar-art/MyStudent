@@ -1,0 +1,6 @@
+{
+  "name": "MyStudent",
+  "description": "Plataforma educativa y social para estudiantes: organización académica, apuntes, calificaciones, clases, grupos de estudio, mensajería en tiempo real y gamificación.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
