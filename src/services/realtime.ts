@@ -151,7 +151,21 @@ function removeSocketFromRoom(ws: AuthedSocket, roomId: string) {
 }
 
 export function attachWebSocketServer(httpServer: HttpServer) {
-  const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
+  const wss = new WebSocketServer({ noServer: true });
+
+  httpServer.on('upgrade', (req, socket, head) => {
+    try {
+      const url = new URL(req.url || '/', 'http://localhost:3000');
+      if (url.pathname !== '/ws') {
+        return;
+      }
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit('connection', ws, req);
+      });
+    } catch {
+      socket.destroy();
+    }
+  });
 
   wss.on('connection', async (ws: AuthedSocket, req) => {
     ws.isAlive = true;
@@ -160,6 +174,295 @@ export function attachWebSocketServer(httpServer: HttpServer) {
 
     ws.on('pong', () => {
       ws.isAlive = true;
+    });
+
+    let authResolved = false;
+    let socketClosed = false;
+    const pendingMessages: Array<Parameters<WebSocket['on']>[1] extends (...args: infer A) => unknown ? A[0] : unknown> = [];
+
+    const handleSocketMessage = async (rawData: unknown) => {
+      try {
+        const text = typeof rawData === 'string' ? rawData : String(rawData);
+        if (!text || text.length > 65536) return;
+        const msg = JSON.parse(text) as { type?: string; payload?: Record<string, unknown> };
+        const msgType = String(msg?.type || '');
+        const payload = (msg?.payload || {}) as Record<string, unknown>;
+        const roomId = typeof payload.roomId === 'string' ? payload.roomId : '';
+
+        if (!ws.profileId || !roomId) return;
+
+        if (msgType === 'room:join') {
+          const access = await verifyActiveRoomMember(roomId, ws.profileId);
+          if (!access.ok) {
+            safeSend(ws, {
+              type: 'room:error',
+              payload: { roomId, error: 'No tienes acceso activo a esta sala.' },
+            });
+            return;
+          }
+          if (!roomSockets.has(roomId)) roomSockets.set(roomId, new Set());
+          roomSockets.get(roomId)!.add(ws);
+          ws.joinedRooms!.add(roomId);
+
+          const onlineUserIds = getRoomOnlineUserIds(roomId);
+          const voicePeers = getRoomVoicePeersList(roomId);
+          safeSend(ws, {
+            type: 'room:joined',
+            payload: { roomId, onlineUserIds, voicePeers },
+          });
+          broadcastToRoom(roomId, {
+            type: 'room:presence',
+            payload: { roomId, onlineUserIds, voicePeers },
+          });
+          return;
+        }
+
+        if (msgType === 'room:leave') {
+          removeSocketFromRoom(ws, roomId);
+          return;
+        }
+
+        // All remaining room/WebRTC actions require membership in joinedRooms or DB
+        const isJoined = ws.joinedRooms?.has(roomId);
+        if (!isJoined) {
+          const access = await verifyActiveRoomMember(roomId, ws.profileId);
+          if (!access.ok) return;
+          if (!roomSockets.has(roomId)) roomSockets.set(roomId, new Set());
+          roomSockets.get(roomId)!.add(ws);
+          ws.joinedRooms!.add(roomId);
+        }
+
+        if (msgType === 'room:cursor') {
+          sendToRoomSockets(
+            roomId,
+            {
+              type: 'room:cursor',
+              payload: {
+                roomId,
+                userId: ws.profileId,
+                displayName: ws.displayName,
+                x: Number(payload.x || 0),
+                y: Number(payload.y || 0),
+                tool: typeof payload.tool === 'string' ? payload.tool.slice(0, 24) : 'select',
+              },
+            },
+            { excludeSocket: ws }
+          );
+          return;
+        }
+
+        if (msgType === 'room:typing') {
+          sendToRoomSockets(
+            roomId,
+            {
+              type: 'room:typing',
+              payload: {
+                roomId,
+                userId: ws.profileId,
+                displayName: ws.displayName,
+                channel: payload.channel === 'ai' ? 'ai' : 'chat',
+                isTyping: Boolean(payload.isTyping),
+              },
+            },
+            { excludeSocket: ws }
+          );
+          return;
+        }
+
+        if (msgType === 'room:wb_stroke') {
+          const nested =
+            payload.stroke && typeof payload.stroke === 'object'
+              ? (payload.stroke as Record<string, unknown>)
+              : payload;
+          const strokeId = typeof nested.strokeId === 'string' ? nested.strokeId.slice(0, 80) : '';
+          if (!strokeId) return;
+          const rawPoints = Array.isArray(nested.points) ? nested.points.slice(0, 260) : [];
+          const points = rawPoints
+            .filter(
+              (pt): pt is { x: number; y: number } =>
+                Boolean(pt) &&
+                typeof pt === 'object' &&
+                Number.isFinite(Number((pt as { x?: unknown }).x)) &&
+                Number.isFinite(Number((pt as { y?: unknown }).y))
+            )
+            .map((pt) => ({
+              x: Math.round(Number(pt.x) * 10) / 10,
+              y: Math.round(Number(pt.y) * 10) / 10,
+            }));
+          const color = typeof nested.color === 'string' ? nested.color.slice(0, 24) : '#2563eb';
+          const strokeWidth = Math.min(16, Math.max(1, Number(nested.strokeWidth || 3)));
+          const ended = Boolean(nested.ended);
+
+          sendToRoomSockets(
+            roomId,
+            {
+              type: 'room:wb_stroke',
+              payload: {
+                roomId,
+                userId: ws.profileId,
+                displayName: ws.displayName,
+                strokeId,
+                color,
+                strokeWidth,
+                points,
+                ended,
+              },
+            },
+            { excludeSocket: ws }
+          );
+          return;
+        }
+
+        // Screen sharing is intentionally disabled across Study Rooms
+        if (msgType.startsWith('room:screen:') || msgType.startsWith('webrtc:screen:')) {
+          if (msgType === 'room:screen:start') {
+            safeSend(ws, {
+              type: 'room:screen:rejected',
+              payload: {
+                roomId,
+                reason: 'Compartir pantalla está deshabilitado en MyStudent Study Rooms.',
+              },
+            });
+          }
+          return;
+        }
+
+        if (msgType === 'webrtc:join-voice') {
+          const access = await verifyActiveRoomMember(roomId, ws.profileId);
+          if (!access.ok || !access.allowVoice) {
+            safeSend(ws, {
+              type: 'webrtc:error',
+              payload: { roomId, error: 'La voz en esta sala está deshabilitada.' },
+            });
+            return;
+          }
+          if (!roomVoicePeers.has(roomId)) roomVoicePeers.set(roomId, new Map());
+          const peersMap = roomVoicePeers.get(roomId)!;
+          const muted = access.voiceMutedByMod || Boolean(payload.muted);
+          peersMap.set(ws.profileId, {
+            displayName: ws.displayName || 'Estudiante',
+            muted,
+            speaking: false,
+          });
+          ws.voiceRooms!.add(roomId);
+
+          const peerList = getRoomVoicePeersList(roomId);
+          safeSend(ws, {
+            type: 'webrtc:voice-peers',
+            eventId: crypto.randomUUID(),
+            payload: { roomId, peers: peerList },
+          });
+          const joinedEvt = {
+            type: 'webrtc:peer-joined',
+            eventId: crypto.randomUUID(),
+            payload: {
+              roomId,
+              userId: ws.profileId,
+              displayName: ws.displayName,
+              muted,
+              peers: peerList,
+            },
+          };
+          sendToRoomSockets(roomId, joinedEvt, { excludeSocket: ws });
+          void publishSupabaseBroadcast(`mystudent-room:${roomId}`, 'mystudent_event', joinedEvt);
+          return;
+        }
+
+        if (msgType === 'webrtc:leave-voice') {
+          ws.voiceRooms?.delete(roomId);
+          if (!hasActiveVoiceSocketInRoom(roomId, ws.profileId, ws)) {
+            const peersMap = roomVoicePeers.get(roomId);
+            if (peersMap) {
+              peersMap.delete(ws.profileId);
+              if (peersMap.size === 0) roomVoicePeers.delete(roomId);
+            }
+            const leftEvt = {
+              type: 'webrtc:peer-left',
+              eventId: crypto.randomUUID(),
+              payload: { roomId, userId: ws.profileId, peers: getRoomVoicePeersList(roomId) },
+            };
+            sendToRoomSockets(roomId, leftEvt, { excludeSocket: ws });
+            void publishSupabaseBroadcast(`mystudent-room:${roomId}`, 'mystudent_event', leftEvt);
+          }
+          return;
+        }
+
+        if (msgType === 'webrtc:voice-state') {
+          const peersMap = roomVoicePeers.get(roomId);
+          if (peersMap && peersMap.has(ws.profileId)) {
+            const cur = peersMap.get(ws.profileId)!;
+            peersMap.set(ws.profileId, {
+              ...cur,
+              muted: typeof payload.muted === 'boolean' ? payload.muted : cur.muted,
+              speaking: typeof payload.speaking === 'boolean' ? payload.speaking : cur.speaking,
+            });
+            const stateEvt = {
+              type: 'webrtc:voice-state',
+              eventId: crypto.randomUUID(),
+              payload: {
+                roomId,
+                userId: ws.profileId,
+                muted: peersMap.get(ws.profileId)!.muted,
+                speaking: peersMap.get(ws.profileId)!.speaking,
+                peers: getRoomVoicePeersList(roomId),
+              },
+            };
+            sendToRoomSockets(roomId, stateEvt, { excludeSocket: ws });
+            void publishSupabaseBroadcast(`mystudent-room:${roomId}`, 'mystudent_event', stateEvt);
+          }
+          return;
+        }
+
+        if (msgType === 'webrtc:offer' || msgType === 'webrtc:answer' || msgType === 'webrtc:ice') {
+          const targetUserId = typeof payload.targetUserId === 'string' ? payload.targetUserId : '';
+          if (!targetUserId) return;
+          const signalEvt = {
+            type: msgType,
+            eventId: crypto.randomUUID(),
+            payload: {
+              roomId,
+              fromUserId: ws.profileId,
+              fromDisplayName: ws.displayName,
+              targetUserId,
+              sdp: payload.sdp,
+              candidate: payload.candidate,
+            },
+          };
+          if (hasActiveSocketInRoom(roomId, targetUserId)) {
+            sendToRoomSockets(roomId, signalEvt, { targetUserId });
+          } else {
+            void publishSupabaseBroadcast(`mystudent-room:${roomId}`, 'mystudent_event', signalEvt);
+          }
+        }
+      } catch {
+        // ignore malformed WS frames
+      }
+    };
+
+    ws.on('message', (rawData) => {
+      if (!authResolved) {
+        if (pendingMessages.length < 32) {
+          pendingMessages.push(rawData);
+        }
+        return;
+      }
+      void handleSocketMessage(rawData);
+    });
+
+    ws.on('close', () => {
+      socketClosed = true;
+      pendingMessages.length = 0;
+      if (ws.profileId && userSockets.has(ws.profileId)) {
+        userSockets.get(ws.profileId)!.delete(ws);
+        if (userSockets.get(ws.profileId)!.size === 0) {
+          userSockets.delete(ws.profileId);
+        }
+      }
+      if (ws.joinedRooms && ws.joinedRooms.size > 0) {
+        for (const roomId of Array.from(ws.joinedRooms)) {
+          removeSocketFromRoom(ws, roomId);
+        }
+      }
     });
 
     const url = new URL(req.url || '/ws', 'http://localhost:3000');
@@ -172,6 +475,7 @@ export function attachWebSocketServer(httpServer: HttpServer) {
 
     try {
       const sbUser = await verifySupabaseToken(token);
+      if (socketClosed) return;
       if (!sbUser) {
         ws.close(4001, 'Invalid token');
         return;
@@ -187,6 +491,7 @@ export function attachWebSocketServer(httpServer: HttpServer) {
         .where(eq(profiles.uid, sbUser.id))
         .limit(1);
 
+      if (socketClosed) return;
       if (!profile || profile.status === 'SUSPENDED' || profile.status === 'BLOCKED') {
         ws.close(4003, 'Unauthorized');
         return;
@@ -200,285 +505,22 @@ export function attachWebSocketServer(httpServer: HttpServer) {
       }
       userSockets.get(profile.id)!.add(ws);
 
+      authResolved = true;
       safeSend(ws, { type: 'ws:connected', payload: { profileId: profile.id } });
 
-      ws.on('message', async (rawData) => {
-        try {
-          const text = typeof rawData === 'string' ? rawData : rawData.toString('utf8');
-          if (!text || text.length > 65536) return;
-          const msg = JSON.parse(text) as { type?: string; payload?: Record<string, unknown> };
-          const msgType = String(msg?.type || '');
-          const payload = (msg?.payload || {}) as Record<string, unknown>;
-          const roomId = typeof payload.roomId === 'string' ? payload.roomId : '';
-
-          if (!ws.profileId || !roomId) return;
-
-          if (msgType === 'room:join') {
-            const access = await verifyActiveRoomMember(roomId, ws.profileId);
-            if (!access.ok) {
-              safeSend(ws, {
-                type: 'room:error',
-                payload: { roomId, error: 'No tienes acceso activo a esta sala.' },
-              });
-              return;
-            }
-            if (!roomSockets.has(roomId)) roomSockets.set(roomId, new Set());
-            roomSockets.get(roomId)!.add(ws);
-            ws.joinedRooms!.add(roomId);
-
-            const onlineUserIds = getRoomOnlineUserIds(roomId);
-            const voicePeers = getRoomVoicePeersList(roomId);
-            safeSend(ws, {
-              type: 'room:joined',
-              payload: { roomId, onlineUserIds, voicePeers },
-            });
-            broadcastToRoom(roomId, {
-              type: 'room:presence',
-              payload: { roomId, onlineUserIds, voicePeers },
-            });
-            return;
-          }
-
-          if (msgType === 'room:leave') {
-            removeSocketFromRoom(ws, roomId);
-            return;
-          }
-
-          // All remaining room/WebRTC actions require membership in joinedRooms or DB
-          const isJoined = ws.joinedRooms?.has(roomId);
-          if (!isJoined) {
-            const access = await verifyActiveRoomMember(roomId, ws.profileId);
-            if (!access.ok) return;
-            if (!roomSockets.has(roomId)) roomSockets.set(roomId, new Set());
-            roomSockets.get(roomId)!.add(ws);
-            ws.joinedRooms!.add(roomId);
-          }
-
-          if (msgType === 'room:cursor') {
-            sendToRoomSockets(
-              roomId,
-              {
-                type: 'room:cursor',
-                payload: {
-                  roomId,
-                  userId: ws.profileId,
-                  displayName: ws.displayName,
-                  x: Number(payload.x || 0),
-                  y: Number(payload.y || 0),
-                  tool: typeof payload.tool === 'string' ? payload.tool.slice(0, 24) : 'select',
-                },
-              },
-              { excludeSocket: ws }
-            );
-            return;
-          }
-
-          if (msgType === 'room:typing') {
-            sendToRoomSockets(
-              roomId,
-              {
-                type: 'room:typing',
-                payload: {
-                  roomId,
-                  userId: ws.profileId,
-                  displayName: ws.displayName,
-                  channel: payload.channel === 'ai' ? 'ai' : 'chat',
-                  isTyping: Boolean(payload.isTyping),
-                },
-              },
-              { excludeSocket: ws }
-            );
-            return;
-          }
-
-          if (msgType === 'room:wb_stroke') {
-            const nested =
-              payload.stroke && typeof payload.stroke === 'object'
-                ? (payload.stroke as Record<string, unknown>)
-                : payload;
-            const strokeId = typeof nested.strokeId === 'string' ? nested.strokeId.slice(0, 80) : '';
-            if (!strokeId) return;
-            const rawPoints = Array.isArray(nested.points) ? nested.points.slice(0, 260) : [];
-            const points = rawPoints
-              .filter(
-                (pt): pt is { x: number; y: number } =>
-                  Boolean(pt) &&
-                  typeof pt === 'object' &&
-                  Number.isFinite(Number((pt as { x?: unknown }).x)) &&
-                  Number.isFinite(Number((pt as { y?: unknown }).y))
-              )
-              .map((pt) => ({
-                x: Math.round(Number(pt.x) * 10) / 10,
-                y: Math.round(Number(pt.y) * 10) / 10,
-              }));
-            const color = typeof nested.color === 'string' ? nested.color.slice(0, 24) : '#2563eb';
-            const strokeWidth = Math.min(16, Math.max(1, Number(nested.strokeWidth || 3)));
-            const ended = Boolean(nested.ended);
-
-            sendToRoomSockets(
-              roomId,
-              {
-                type: 'room:wb_stroke',
-                payload: {
-                  roomId,
-                  userId: ws.profileId,
-                  displayName: ws.displayName,
-                  strokeId,
-                  color,
-                  strokeWidth,
-                  points,
-                  ended,
-                },
-              },
-              { excludeSocket: ws }
-            );
-            return;
-          }
-
-          // Screen sharing is intentionally disabled across Study Rooms
-          if (msgType.startsWith('room:screen:') || msgType.startsWith('webrtc:screen:')) {
-            if (msgType === 'room:screen:start') {
-              safeSend(ws, {
-                type: 'room:screen:rejected',
-                payload: {
-                  roomId,
-                  reason: 'Compartir pantalla está deshabilitado en MyStudent Study Rooms.',
-                },
-              });
-            }
-            return;
-          }
-
-          if (msgType === 'webrtc:join-voice') {
-            const access = await verifyActiveRoomMember(roomId, ws.profileId);
-            if (!access.ok || !access.allowVoice) {
-              safeSend(ws, {
-                type: 'webrtc:error',
-                payload: { roomId, error: 'La voz en esta sala está deshabilitada.' },
-              });
-              return;
-            }
-            if (!roomVoicePeers.has(roomId)) roomVoicePeers.set(roomId, new Map());
-            const peersMap = roomVoicePeers.get(roomId)!;
-            const muted = access.voiceMutedByMod || Boolean(payload.muted);
-            peersMap.set(ws.profileId, {
-              displayName: ws.displayName || 'Estudiante',
-              muted,
-              speaking: false,
-            });
-            ws.voiceRooms!.add(roomId);
-
-            const peerList = getRoomVoicePeersList(roomId);
-            safeSend(ws, {
-              type: 'webrtc:voice-peers',
-              payload: { roomId, peers: peerList },
-            });
-            sendToRoomSockets(
-              roomId,
-              {
-                type: 'webrtc:peer-joined',
-                payload: {
-                  roomId,
-                  userId: ws.profileId,
-                  displayName: ws.displayName,
-                  muted,
-                  peers: peerList,
-                },
-              },
-              { excludeSocket: ws }
-            );
-            return;
-          }
-
-          if (msgType === 'webrtc:leave-voice') {
-            ws.voiceRooms?.delete(roomId);
-            const peersMap = roomVoicePeers.get(roomId);
-            if (peersMap) {
-              peersMap.delete(ws.profileId);
-              if (peersMap.size === 0) roomVoicePeers.delete(roomId);
-            }
-            sendToRoomSockets(
-              roomId,
-              {
-                type: 'webrtc:peer-left',
-                payload: { roomId, userId: ws.profileId, peers: getRoomVoicePeersList(roomId) },
-              },
-              { excludeSocket: ws }
-            );
-            return;
-          }
-
-          if (msgType === 'webrtc:voice-state') {
-            const peersMap = roomVoicePeers.get(roomId);
-            if (peersMap && peersMap.has(ws.profileId)) {
-              const cur = peersMap.get(ws.profileId)!;
-              peersMap.set(ws.profileId, {
-                ...cur,
-                muted: typeof payload.muted === 'boolean' ? payload.muted : cur.muted,
-                speaking: typeof payload.speaking === 'boolean' ? payload.speaking : cur.speaking,
-              });
-              sendToRoomSockets(
-                roomId,
-                {
-                  type: 'webrtc:voice-state',
-                  payload: {
-                    roomId,
-                    userId: ws.profileId,
-                    muted: peersMap.get(ws.profileId)!.muted,
-                    speaking: peersMap.get(ws.profileId)!.speaking,
-                    peers: getRoomVoicePeersList(roomId),
-                  },
-                },
-                { excludeSocket: ws }
-              );
-            }
-            return;
-          }
-
-          if (msgType === 'webrtc:offer' || msgType === 'webrtc:answer' || msgType === 'webrtc:ice') {
-            const targetUserId = typeof payload.targetUserId === 'string' ? payload.targetUserId : '';
-            if (!targetUserId) return;
-            const signalEvt = {
-              type: msgType,
-              eventId: crypto.randomUUID(),
-              payload: {
-                roomId,
-                fromUserId: ws.profileId,
-                fromDisplayName: ws.displayName,
-                targetUserId,
-                sdp: payload.sdp,
-                candidate: payload.candidate,
-              },
-            };
-            if (hasActiveSocketInRoom(roomId, targetUserId)) {
-              sendToRoomSockets(roomId, signalEvt, { targetUserId });
-            } else {
-              void publishSupabaseBroadcast(`mystudent-room:${roomId}`, 'mystudent_event', signalEvt);
-            }
-          }
-        } catch {
-          // ignore malformed WS frames
+      while (pendingMessages.length > 0 && !socketClosed) {
+        const queued = pendingMessages.shift();
+        if (queued !== undefined) {
+          await handleSocketMessage(queued);
         }
-      });
-
-      ws.on('close', () => {
-        if (ws.profileId && userSockets.has(ws.profileId)) {
-          userSockets.get(ws.profileId)!.delete(ws);
-          if (userSockets.get(ws.profileId)!.size === 0) {
-            userSockets.delete(ws.profileId);
-          }
-        }
-        if (ws.joinedRooms && ws.joinedRooms.size > 0) {
-          for (const roomId of Array.from(ws.joinedRooms)) {
-            removeSocketFromRoom(ws, roomId);
-          }
-        }
-      });
+      }
     } catch (error) {
       console.error('WebSocket auth failed:', error);
       ws.close(4001, 'Invalid token');
     }
   });
+
+
 
   const interval = setInterval(() => {
     wss.clients.forEach((client) => {

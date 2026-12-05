@@ -58,6 +58,8 @@ interface VoiceCallContextValue {
 const ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
+  { urls: 'stun:stun3.l.google.com:19302' },
 ];
 
 const VoiceCallContext = createContext<VoiceCallContextValue | null>(null);
@@ -81,12 +83,17 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
   mutedRef.current = muted;
   const currentUserIdRef = useRef(profile?.id || '');
   currentUserIdRef.current = profile?.id || '';
+  const currentDisplayNameRef = useRef(profile?.displayName || 'Tú');
+  currentDisplayNameRef.current = profile?.displayName || 'Tú';
 
   const wsRef = useRef<WebSocket | null>(null);
   const sbChannelRef = useRef<{ unsubscribe: () => void } | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const fallbackOfferTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const localStreamRef = useRef<MediaStream | null>(null);
   const peerConnsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+  const pendingIceRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
+  const seenEventIdsRef = useRef<Set<string>>(new Set());
   const audioCtxRef = useRef<AudioContext | null>(null);
   const speakingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const voiceMutedByModRef = useRef(false);
@@ -100,6 +107,12 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const cleanupPeer = useCallback((peerId: string) => {
+    const fallbackTimer = fallbackOfferTimersRef.current.get(peerId);
+    if (fallbackTimer) {
+      clearTimeout(fallbackTimer);
+      fallbackOfferTimersRef.current.delete(peerId);
+    }
+    pendingIceRef.current.delete(peerId);
     const pc = peerConnsRef.current.get(peerId);
     if (pc) {
       try {
@@ -123,6 +136,12 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
         clearTimeout(reconnectTimerRef.current);
         reconnectTimerRef.current = null;
       }
+      for (const timer of fallbackOfferTimersRef.current.values()) {
+        clearTimeout(timer);
+      }
+      fallbackOfferTimersRef.current.clear();
+      pendingIceRef.current.clear();
+      seenEventIdsRef.current.clear();
       if (speakingTimerRef.current) {
         clearInterval(speakingTimerRef.current);
         speakingTimerRef.current = null;
@@ -191,13 +210,32 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
     };
   }, [teardownMediaAndSockets]);
 
+  const flushPendingIce = useCallback(async (peerId: string, pc: RTCPeerConnection) => {
+    const queued = pendingIceRef.current.get(peerId);
+    if (!queued || queued.length === 0) return;
+    pendingIceRef.current.delete(peerId);
+    for (const candidate of queued) {
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(candidate));
+      } catch {
+        // ignore transient ICE candidate failure
+      }
+    }
+  }, []);
+
   const createPeerConnection = useCallback(
-    (peerId: string) => {
+    (peerId: string, opts?: { forceRecreate?: boolean }) => {
       const existing = peerConnsRef.current.get(peerId);
-      if (existing) return existing;
+      if (existing) {
+        if (!opts?.forceRecreate && existing.connectionState !== 'closed' && existing.connectionState !== 'failed') {
+          return existing;
+        }
+        cleanupPeer(peerId);
+      }
 
       const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
       peerConnsRef.current.set(peerId, pc);
+      let iceRestartAttempted = false;
 
       if (localStreamRef.current) {
         for (const track of localStreamRef.current.getTracks()) {
@@ -215,13 +253,20 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
       };
 
       pc.ontrack = (e) => {
-        const stream = e.streams[0];
-        if (stream) {
-          setRemoteStreams((prev) => ({ ...prev, [peerId]: stream }));
-        }
+        const stream = (e.streams && e.streams[0]) || new MediaStream([e.track]);
+        setRemoteStreams((prev) => ({ ...prev, [peerId]: stream }));
       };
 
       pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'failed' && !iceRestartAttempted) {
+          iceRestartAttempted = true;
+          try {
+            pc.restartIce();
+            return;
+          } catch {
+            // fall through to cleanup
+          }
+        }
         if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
           cleanupPeer(peerId);
         }
@@ -233,10 +278,18 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
   );
 
   const handleSignalMessage = useCallback(
-    async (evt: { type?: string; payload?: Record<string, unknown> }) => {
+    async (evt: { type?: string; eventId?: string; payload?: Record<string, unknown> }) => {
       const call = activeCallRef.current;
       const myId = currentUserIdRef.current;
       if (!call || !evt?.type) return;
+      if (evt.eventId) {
+        if (seenEventIdsRef.current.has(evt.eventId)) return;
+        seenEventIdsRef.current.add(evt.eventId);
+        if (seenEventIdsRef.current.size > 300) {
+          const oldest = seenEventIdsRef.current.values().next().value;
+          if (oldest) seenEventIdsRef.current.delete(oldest);
+        }
+      }
       const p = (evt.payload || {}) as Record<string, unknown>;
       if (p.roomId && String(p.roomId) !== call.roomId) return;
       if (p.targetUserId && myId && String(p.targetUserId) !== myId && evt.type !== 'webrtc:force-mute') {
@@ -246,7 +299,32 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
       switch (evt.type) {
         case 'webrtc:voice-peers': {
           if (Array.isArray(p.peers)) {
-            setVoicePeers(p.peers as GlobalVoicePeer[]);
+            const list = p.peers as GlobalVoicePeer[];
+            setVoicePeers(list);
+            // Safety net: if an existing peer didn't initiate an offer within 1.1s, initiate from our side
+            for (const vp of list) {
+              if (!vp.userId || vp.userId === myId) continue;
+              if (peerConnsRef.current.has(vp.userId) || fallbackOfferTimersRef.current.has(vp.userId)) {
+                continue;
+              }
+              const targetId = vp.userId;
+              const timer = setTimeout(() => {
+                fallbackOfferTimersRef.current.delete(targetId);
+                if (!activeCallRef.current || activeCallRef.current.roomId !== call.roomId) return;
+                if (peerConnsRef.current.has(targetId)) return;
+                const pc = createPeerConnection(targetId);
+                void (async () => {
+                  try {
+                    const offer = await pc.createOffer();
+                    await pc.setLocalDescription(offer);
+                    sendSignal('webrtc:offer', { targetUserId: targetId, sdp: pc.localDescription });
+                  } catch {
+                    cleanupPeer(targetId);
+                  }
+                })();
+              }, 1100);
+              fallbackOfferTimersRef.current.set(targetId, timer);
+            }
           }
           break;
         }
@@ -306,7 +384,12 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
           }
           const peerId = String(p.userId || '');
           if (!peerId || peerId === myId) return;
-          const pc = createPeerConnection(peerId);
+          const pendingTimer = fallbackOfferTimersRef.current.get(peerId);
+          if (pendingTimer) {
+            clearTimeout(pendingTimer);
+            fallbackOfferTimersRef.current.delete(peerId);
+          }
+          const pc = createPeerConnection(peerId, { forceRecreate: true });
           try {
             const offer = await pc.createOffer();
             await pc.setLocalDescription(offer);
@@ -327,11 +410,22 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
         case 'webrtc:offer': {
           const fromId = String(p.fromUserId || '');
           if (!fromId || fromId === myId || !p.sdp) return;
+          const pendingTimer = fallbackOfferTimersRef.current.get(fromId);
+          if (pendingTimer) {
+            clearTimeout(pendingTimer);
+            fallbackOfferTimersRef.current.delete(fromId);
+          }
           const pc = createPeerConnection(fromId);
           try {
+            const polite = Boolean(myId && fromId && myId < fromId);
+            if (pc.signalingState !== 'stable') {
+              if (!polite) return;
+              await pc.setLocalDescription({ type: 'rollback' });
+            }
             await pc.setRemoteDescription(
               new RTCSessionDescription(p.sdp as RTCSessionDescriptionInit)
             );
+            await flushPendingIce(fromId, pc);
             const answer = await pc.createAnswer();
             await pc.setLocalDescription(answer);
             sendSignal('webrtc:answer', { targetUserId: fromId, sdp: pc.localDescription });
@@ -348,6 +442,7 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
               await pc.setRemoteDescription(
                 new RTCSessionDescription(p.sdp as RTCSessionDescriptionInit)
               );
+              await flushPendingIce(fromId, pc);
             } catch {
               // ignore mismatched state
             }
@@ -356,13 +451,20 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
         }
         case 'webrtc:ice': {
           const fromId = String(p.fromUserId || '');
+          if (!fromId || fromId === myId || !p.candidate) return;
           const pc = peerConnsRef.current.get(fromId);
-          if (pc && p.candidate) {
-            try {
-              await pc.addIceCandidate(new RTCIceCandidate(p.candidate as RTCIceCandidateInit));
-            } catch {
-              // ignore transient ICE candidate failure
+          if (!pc || !pc.remoteDescription) {
+            const list = pendingIceRef.current.get(fromId) || [];
+            if (list.length < 40) {
+              list.push(p.candidate as RTCIceCandidateInit);
+              pendingIceRef.current.set(fromId, list);
             }
+            return;
+          }
+          try {
+            await pc.addIceCandidate(new RTCIceCandidate(p.candidate as RTCIceCandidateInit));
+          } catch {
+            // ignore transient ICE candidate failure
           }
           break;
         }
@@ -370,7 +472,7 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
           break;
       }
     },
-    [cleanupPeer, createPeerConnection, leaveCall, sendSignal, showToast]
+    [cleanupPeer, createPeerConnection, flushPendingIce, leaveCall, sendSignal, showToast]
   );
 
   const openPersistentVoiceSocket = useCallback(
@@ -407,6 +509,7 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
           try {
             const parsed = JSON.parse(String(msgEvt.data)) as {
               type?: string;
+              eventId?: string;
               payload?: Record<string, unknown>;
             };
             void handleSignalMessage(parsed);
@@ -434,10 +537,12 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
       // Multi-instance Supabase broadcast fallback listener for WebRTC signaling
       const sb = await getSupabaseBrowserClient();
       if (sb && activeCallRef.current?.roomId === roomId) {
-        const ch = sb.channel(`mystudent-voice:${roomId}`);
+        const ch = sb.channel(`mystudent-room:${roomId}`);
         ch.on('broadcast', { event: 'mystudent_event' }, (msg) => {
           if (msg?.payload) {
-            void handleSignalMessage(msg.payload as { type?: string; payload?: Record<string, unknown> });
+            void handleSignalMessage(
+              msg.payload as { type?: string; eventId?: string; payload?: Record<string, unknown> }
+            );
           }
         }).subscribe();
         sbChannelRef.current = ch;
@@ -478,7 +583,14 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
 
       setConnecting(true);
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+          video: false,
+        });
         localStreamRef.current = stream;
         const startMuted = Boolean(voiceMutedByMod);
         voiceMutedByModRef.current = startMuted;
@@ -495,7 +607,18 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
         };
         activeCallRef.current = nextCall;
         setActiveCall(nextCall);
-        setVoicePeers(initialPeers);
+        const myId = currentUserIdRef.current;
+        const myName = currentDisplayNameRef.current || 'Tú';
+        const seededPeers = [...initialPeers];
+        if (myId && !seededPeers.some((vp) => vp.userId === myId)) {
+          seededPeers.push({
+            userId: myId,
+            displayName: myName,
+            muted: startMuted,
+            speaking: false,
+          });
+        }
+        setVoicePeers(seededPeers);
 
         // Local VAD / speaking level monitor
         const AudioCtx =
@@ -504,6 +627,9 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
         if (AudioCtx) {
           const ctx = new AudioCtx();
           audioCtxRef.current = ctx;
+          if (ctx.state === 'suspended') {
+            void ctx.resume().catch(() => {});
+          }
           const src = ctx.createMediaStreamSource(stream);
           const analyser = ctx.createAnalyser();
           analyser.fftSize = 256;
@@ -634,9 +760,33 @@ function PersistentRemoteAudio({ stream, volume }: { stream: MediaStream; volume
   const ref = useRef<HTMLAudioElement | null>(null);
 
   useEffect(() => {
-    if (ref.current) {
-      ref.current.srcObject = stream;
-    }
+    const el = ref.current;
+    if (!el) return;
+    el.srcObject = stream;
+    el.muted = false;
+
+    let retryCleanup: (() => void) | null = null;
+    const tryPlay = () => {
+      void el.play().catch(() => {
+        const unlock = () => {
+          void el.play().catch(() => {});
+          window.removeEventListener('pointerdown', unlock);
+          window.removeEventListener('keydown', unlock);
+          retryCleanup = null;
+        };
+        window.addEventListener('pointerdown', unlock, { once: true });
+        window.addEventListener('keydown', unlock, { once: true });
+        retryCleanup = () => {
+          window.removeEventListener('pointerdown', unlock);
+          window.removeEventListener('keydown', unlock);
+        };
+      });
+    };
+
+    tryPlay();
+    return () => {
+      if (retryCleanup) retryCleanup();
+    };
   }, [stream]);
 
   useEffect(() => {
@@ -645,7 +795,7 @@ function PersistentRemoteAudio({ stream, volume }: { stream: MediaStream; volume
     }
   }, [volume]);
 
-  return <audio ref={ref} autoPlay playsInline className="hidden" />;
+  return <audio ref={ref} autoPlay playsInline className="sr-only pointer-events-none" />;
 }
 
 export function useVoiceCall() {

@@ -157,8 +157,26 @@ export async function getSmartReminderSuggestions(userId: string): Promise<Smart
   const in14Days = new Date(now.getTime() + 14 * 24 * 60 * 60 * 1000);
 
   const [examRows, taskRows, eventRows, existingReminders, subjectRows] = await Promise.all([
-    db.select().from(exams).where(eq(exams.userId, userId)),
-    db.select().from(tasks).where(eq(tasks.userId, userId)),
+    db
+      .select({
+        id: exams.id,
+        subjectId: exams.subjectId,
+        title: exams.title,
+        examDate: exams.examDate,
+        examTime: exams.examTime,
+      })
+      .from(exams)
+      .where(eq(exams.userId, userId)),
+    db
+      .select({
+        id: tasks.id,
+        subjectId: tasks.subjectId,
+        title: tasks.title,
+        dueDate: tasks.dueDate,
+        status: tasks.status,
+      })
+      .from(tasks)
+      .where(eq(tasks.userId, userId)),
     db.select().from(calendarEvents).where(eq(calendarEvents.userId, userId)),
     db
       .select({
@@ -167,7 +185,10 @@ export async function getSmartReminderSuggestions(userId: string): Promise<Smart
       })
       .from(reminders)
       .where(and(eq(reminders.userId, userId), eq(reminders.isActive, true))),
-    db.select().from(subjects).where(eq(subjects.userId, userId)),
+    db
+      .select({ id: subjects.id, name: subjects.name })
+      .from(subjects)
+      .where(eq(subjects.userId, userId)),
   ]);
 
   const subjectMap = new Map(subjectRows.map((s) => [s.id, s.name]));

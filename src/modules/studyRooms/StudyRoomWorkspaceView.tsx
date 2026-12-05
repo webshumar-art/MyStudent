@@ -572,8 +572,9 @@ export function StudyRoomWorkspaceView({ roomId, onExitToLobby }: StudyRoomWorks
     data;
 
   const onlineIdsSet = new Set(realtime.onlineUserIds);
-  const voicePeers =
-    realtime.voicePeers.length > 0 ? realtime.voicePeers : data.voicePeers || [];
+  const voicePeers = realtime.hasVoicePeersUpdate
+    ? realtime.voicePeers
+    : data.voicePeers || [];
 
   const chatTabsNode = (
     <StudyRoomChatTabs

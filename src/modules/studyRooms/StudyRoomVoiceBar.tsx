@@ -43,7 +43,11 @@ export function StudyRoomVoiceBar({
 
   const inThisRoomVoice = activeCall?.roomId === roomId;
   const inOtherRoomVoice = Boolean(activeCall && activeCall.roomId !== roomId);
-  const displayedPeers = inThisRoomVoice && callVoicePeers.length > 0 ? callVoicePeers : voicePeers;
+  const displayedPeers = inThisRoomVoice
+    ? callVoicePeers.length >= voicePeers.length
+      ? callVoicePeers
+      : voicePeers
+    : voicePeers;
 
   useEffect(() => {
     if (inThisRoomVoice) {

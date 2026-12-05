@@ -40,9 +40,56 @@ router.get('/', async (req: AuthRequest, res) => {
         .where(eq(reminders.userId, userId))
         .orderBy(desc(reminders.isActive), asc(reminders.nextTriggerAt), desc(reminders.createdAt)),
       getSmartReminderSuggestions(userId),
-      db.select().from(subjects).where(eq(subjects.userId, userId)).orderBy(asc(subjects.name)),
-      db.select().from(tasks).where(eq(tasks.userId, userId)).orderBy(asc(tasks.dueDate)),
-      db.select().from(exams).where(eq(exams.userId, userId)).orderBy(asc(exams.examDate)),
+      db
+        .select({
+          id: subjects.id,
+          userId: subjects.userId,
+          classId: subjects.classId,
+          name: subjects.name,
+          color: subjects.color,
+          teacher: subjects.teacher,
+          classroom: subjects.classroom,
+          description: subjects.description,
+          createdAt: subjects.createdAt,
+          updatedAt: subjects.updatedAt,
+        })
+        .from(subjects)
+        .where(eq(subjects.userId, userId))
+        .orderBy(asc(subjects.name)),
+      db
+        .select({
+          id: tasks.id,
+          userId: tasks.userId,
+          subjectId: tasks.subjectId,
+          title: tasks.title,
+          description: tasks.description,
+          dueDate: tasks.dueDate,
+          priority: tasks.priority,
+          status: tasks.status,
+          completedAt: tasks.completedAt,
+          createdAt: tasks.createdAt,
+          updatedAt: tasks.updatedAt,
+        })
+        .from(tasks)
+        .where(eq(tasks.userId, userId))
+        .orderBy(asc(tasks.dueDate)),
+      db
+        .select({
+          id: exams.id,
+          userId: exams.userId,
+          subjectId: exams.subjectId,
+          title: exams.title,
+          examDate: exams.examDate,
+          examTime: exams.examTime,
+          description: exams.description,
+          syllabus: exams.syllabus,
+          prepStatus: exams.prepStatus,
+          createdAt: exams.createdAt,
+          updatedAt: exams.updatedAt,
+        })
+        .from(exams)
+        .where(eq(exams.userId, userId))
+        .orderBy(asc(exams.examDate)),
       db
         .select()
         .from(calendarEvents)

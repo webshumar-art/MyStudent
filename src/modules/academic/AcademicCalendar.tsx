@@ -51,6 +51,13 @@ function toDateKey(d: Date) {
   return `${y}-${m}-${day}`;
 }
 
+function toLocalDateTimeInput(d: Date) {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(
+    d.getHours()
+  )}:${pad(d.getMinutes())}`;
+}
+
 export function AcademicCalendar({
   events,
   communityEvents = [],
@@ -70,7 +77,7 @@ export function AcademicCalendar({
   const [description, setDescription] = useState('');
   const [eventType, setEventType] = useState<'PERSONAL' | 'STUDY' | 'OTHER'>('PERSONAL');
   const [subjectId, setSubjectId] = useState('');
-  const [startAt, setStartAt] = useState(() => new Date().toISOString().slice(0, 16));
+  const [startAt, setStartAt] = useState(() => toLocalDateTimeInput(new Date()));
   const [saving, setSaving] = useState(false);
 
   // Inline edit state for selectedItem (EVENT)
@@ -99,6 +106,7 @@ export function AcademicCalendar({
     for (const t of tasks) {
       if (!t.dueDate) continue;
       const d = new Date(t.dueDate);
+      if (isNaN(d.getTime())) continue;
       const subj = t.subjectId ? subjectMap.get(t.subjectId) : null;
       pushItem({
         id: `t-${t.id}`,
@@ -116,7 +124,9 @@ export function AcademicCalendar({
     }
 
     for (const ex of exams) {
+      if (!ex.examDate) continue;
       const d = new Date(ex.examDate);
+      if (isNaN(d.getTime())) continue;
       const subj = ex.subjectId ? subjectMap.get(ex.subjectId) : null;
       pushItem({
         id: `e-${ex.id}`,
@@ -134,7 +144,9 @@ export function AcademicCalendar({
     }
 
     for (const ev of events) {
+      if (!ev.startAt) continue;
       const d = new Date(ev.startAt);
+      if (isNaN(d.getTime())) continue;
       const subj = ev.subjectId ? subjectMap.get(ev.subjectId) : null;
       pushItem({
         id: ev.id,
@@ -154,7 +166,9 @@ export function AcademicCalendar({
     }
 
     for (const cev of communityEvents) {
+      if (!cev.startsAt) continue;
       const d = new Date(cev.startsAt);
+      if (isNaN(d.getTime())) continue;
       pushItem({
         id: `ce-${cev.id}`,
         rawId: cev.id,
@@ -171,6 +185,14 @@ export function AcademicCalendar({
 
     return map;
   }, [tasks, exams, events, communityEvents, subjectMap, subjectFilter]);
+
+  const openCreateForDate = (d: Date) => {
+    const preset = new Date(d);
+    const now = new Date();
+    preset.setHours(now.getHours(), Math.floor(now.getMinutes() / 15) * 15, 0, 0);
+    setStartAt(toLocalDateTimeInput(preset));
+    setModalOpen(true);
+  };
 
   const shiftCursor = (dir: number) => {
     const next = new Date(cursor);
@@ -430,68 +452,79 @@ export function AcademicCalendar({
       </div>
 
       {view === 'month' && (
-        <div className="glass-panel rounded-2xl overflow-hidden">
-          <div className="grid grid-cols-7 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 text-center text-xs font-medium text-slate-500 py-2">
-            {['Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb', 'Dom'].map((d) => (
-              <div key={d}>{d}</div>
-            ))}
-          </div>
-          <div className="grid grid-cols-7 divide-x divide-y divide-slate-100 dark:divide-slate-800">
-            {monthGrid.map((dateObj) => {
-              const key = toDateKey(dateObj);
-              const inMonth = dateObj.getMonth() === cursor.getMonth();
-              const dayItems = itemsByDay.get(key) || [];
-              const isToday = key === todayKey;
-              return (
-                <div
-                  key={key}
-                  className={`min-h-[92px] p-2 ${
-                    inMonth ? 'bg-white/60 dark:bg-slate-900/50' : 'bg-slate-50/50 dark:bg-slate-950/40'
-                  }`}
-                >
-                  <div className="flex items-center justify-between mb-1">
-                    <span
-                      className={`font-mono text-xs tabular-nums ${
-                        isToday
-                          ? 'inline-flex h-5 w-5 items-center justify-center rounded-full bg-blue-600 text-white font-semibold'
-                          : inMonth
-                          ? 'text-slate-700 dark:text-slate-300'
-                          : 'text-slate-400'
-                      }`}
-                    >
-                      {dateObj.getDate()}
-                    </span>
-                  </div>
-                  <div className="space-y-1">
-                    {dayItems.slice(0, 3).map((item) => (
-                      <button
-                        key={item.id}
-                        type="button"
-                        onClick={() => openItemDetail(item)}
-                        className={`w-full text-left rounded border px-1.5 py-0.5 text-[11px] truncate hover:brightness-95 transition-all ${kindColor(
-                          item.kind
-                        )}`}
-                        title={`${item.title} (${item.meta})`}
+        <div className="glass-panel rounded-2xl overflow-x-auto">
+          <div className="min-w-[660px]">
+            <div className="grid grid-cols-7 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 text-center text-xs font-medium text-slate-500 py-2">
+              {['Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb', 'Dom'].map((d) => (
+                <div key={d}>{d}</div>
+              ))}
+            </div>
+            <div className="grid grid-cols-7 divide-x divide-y divide-slate-100 dark:divide-slate-800">
+              {monthGrid.map((dateObj) => {
+                const key = toDateKey(dateObj);
+                const inMonth = dateObj.getMonth() === cursor.getMonth();
+                const dayItems = itemsByDay.get(key) || [];
+                const isToday = key === todayKey;
+                return (
+                  <div
+                    key={key}
+                    className={`group min-h-[96px] p-2 ${
+                      inMonth ? 'bg-white/60 dark:bg-slate-900/50' : 'bg-slate-50/50 dark:bg-slate-950/40'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between mb-1">
+                      <span
+                        className={`font-mono text-xs tabular-nums ${
+                          isToday
+                            ? 'inline-flex h-5 w-5 items-center justify-center rounded-full bg-blue-600 text-white font-semibold'
+                            : inMonth
+                            ? 'text-slate-700 dark:text-slate-300'
+                            : 'text-slate-400'
+                        }`}
                       >
-                        {item.title}
-                      </button>
-                    ))}
-                    {dayItems.length > 3 && (
+                        {dateObj.getDate()}
+                      </span>
                       <button
                         type="button"
-                        onClick={() => {
-                          setCursor(dateObj);
-                          setView('day');
-                        }}
-                        className="text-[10px] text-blue-600 dark:text-blue-400 font-medium hover:underline"
+                        onClick={() => openCreateForDate(dateObj)}
+                        aria-label={`Añadir evento el ${dateObj.toLocaleDateString('es-ES')}`}
+                        title="Añadir evento este día"
+                        className="opacity-0 group-hover:opacity-100 focus:opacity-100 rounded p-0.5 text-slate-400 hover:bg-blue-50 hover:text-blue-600 dark:hover:bg-blue-950/50 transition-opacity"
                       >
-                        +{dayItems.length - 3} más
+                        <Plus className="w-3 h-3" />
                       </button>
-                    )}
+                    </div>
+                    <div className="space-y-1">
+                      {dayItems.slice(0, 3).map((item) => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => openItemDetail(item)}
+                          className={`w-full text-left rounded border px-1.5 py-0.5 text-[11px] truncate hover:brightness-95 transition-all ${kindColor(
+                            item.kind
+                          )}`}
+                          title={`${item.title} (${item.meta})`}
+                        >
+                          {item.title}
+                        </button>
+                      ))}
+                      {dayItems.length > 3 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCursor(dateObj);
+                            setView('day');
+                          }}
+                          className="text-[10px] text-blue-600 dark:text-blue-400 font-medium hover:underline"
+                        >
+                          +{dayItems.length - 3} más
+                        </button>
+                      )}
+                    </div>
                   </div>
-                </div>
-              );
-            })}
+                );
+              })}
+            </div>
           </div>
         </div>
       )}

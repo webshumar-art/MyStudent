@@ -787,10 +787,11 @@ router.delete('/exams/:id', async (req: AuthRequest, res) => {
 router.get('/calendar', async (req: AuthRequest, res) => {
   try {
     const userId = req.profile!.id;
-    const [eventsRows, tasksRows, examsRows, myParticipations] = await Promise.all([
+    const [eventsRows, tasksRows, examsRows, subjectsRows, myParticipations] = await Promise.all([
       db.select().from(calendarEvents).where(eq(calendarEvents.userId, userId)),
       selectTasksSafe(userId),
       selectExamsSafe(userId),
+      selectSubjectsSafe(userId),
       db
         .select({
           id: communityEvents.id,
@@ -804,18 +805,36 @@ router.get('/calendar', async (req: AuthRequest, res) => {
         })
         .from(communityEventParticipants)
         .innerJoin(communityEvents, eq(communityEventParticipants.eventId, communityEvents.id))
-        .where(eq(communityEventParticipants.userId, userId)),
+        .where(eq(communityEventParticipants.userId, userId))
+        .catch(() => []),
     ]);
 
     res.json({
       events: eventsRows,
       tasks: tasksRows.filter((t) => t.dueDate !== null),
       exams: examsRows,
-      communityEvents: myParticipations.filter((e) => e.rsvpStatus === 'GOING' || e.rsvpStatus === 'MAYBE'),
+      subjects: subjectsRows,
+      communityEvents: myParticipations.filter(
+        (e) => e.rsvpStatus === 'GOING' || e.rsvpStatus === 'MAYBE'
+      ),
     });
   } catch (error) {
     console.error('GET /calendar error:', error);
     res.status(500).json({ error: 'No se pudo cargar el calendario.' });
+  }
+});
+
+router.get('/calendar-events', async (req: AuthRequest, res) => {
+  try {
+    const userId = req.profile!.id;
+    const eventsRows = await db
+      .select()
+      .from(calendarEvents)
+      .where(eq(calendarEvents.userId, userId));
+    res.json({ events: eventsRows });
+  } catch (error) {
+    console.error('GET /calendar-events error:', error);
+    res.status(500).json({ error: 'No se pudieron cargar los eventos del calendario.' });
   }
 });
 

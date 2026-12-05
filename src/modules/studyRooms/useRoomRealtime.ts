@@ -52,6 +52,7 @@ export function useRoomRealtime({
   const [status, setStatus] = useState<RoomRealtimeStatus>('RECONNECTING');
   const [onlineUserIds, setOnlineUserIds] = useState<string[]>([]);
   const [voicePeers, setVoicePeers] = useState<VoicePeerInfo[]>([]);
+  const [hasVoicePeersUpdate, setHasVoicePeersUpdate] = useState(false);
   const [typingUsers, setTypingUsers] = useState<Array<{ userId: string; displayName: string }>>([]);
   const [remoteCursors, setRemoteCursors] = useState<Record<string, RemoteCursorState>>({});
   const [ephemeralStrokes, setEphemeralStrokes] = useState<Record<string, EphemeralStrokeState>>({});
@@ -90,6 +91,7 @@ export function useRoomRealtime({
           }
           if (Array.isArray(p.voicePeers)) {
             setVoicePeers(p.voicePeers as VoicePeerInfo[]);
+            setHasVoicePeersUpdate(true);
           }
           if (joinedOnceRef.current) {
             onReconnectedRef.current?.();
@@ -104,6 +106,19 @@ export function useRoomRealtime({
           }
           if (Array.isArray(p.voicePeers)) {
             setVoicePeers(p.voicePeers as VoicePeerInfo[]);
+            setHasVoicePeersUpdate(true);
+          }
+          break;
+        }
+        case 'webrtc:voice-peers':
+        case 'webrtc:peer-joined':
+        case 'webrtc:peer-left':
+        case 'webrtc:voice-state':
+        case 'webrtc:force-mute':
+        case 'webrtc:force-muted': {
+          if (Array.isArray(p.peers)) {
+            setVoicePeers(p.peers as VoicePeerInfo[]);
+            setHasVoicePeersUpdate(true);
           }
           break;
         }
@@ -243,6 +258,7 @@ export function useRoomRealtime({
 
   // Connect authenticated /ws + Supabase room broadcast channel
   useEffect(() => {
+    setHasVoicePeersUpdate(false);
     let active = true;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let attempt = 0;
@@ -414,6 +430,7 @@ export function useRoomRealtime({
     status,
     onlineUserIds,
     voicePeers,
+    hasVoicePeersUpdate,
     typingUsers,
     remoteCursors,
     ephemeralStrokes,
