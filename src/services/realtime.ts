@@ -1,4 +1,5 @@
 import type { Server as HttpServer } from 'http';
+import crypto from 'crypto';
 import { WebSocketServer, WebSocket } from 'ws';
 import { and, eq } from 'drizzle-orm';
 import { db } from '../db/index.ts';
@@ -16,7 +17,10 @@ interface AuthedSocket extends WebSocket {
 
 const userSockets = new Map<string, Set<AuthedSocket>>();
 const roomSockets = new Map<string, Set<AuthedSocket>>();
-const roomVoicePeers = new Map<string, Map<string, { displayName: string; muted: boolean; speaking: boolean }>>();
+const roomVoicePeers = new Map<
+  string,
+  Map<string, { displayName: string; muted: boolean; speaking: boolean }>
+>();
 
 function safeSend(sock: WebSocket, data: unknown) {
   if (sock.readyState === WebSocket.OPEN) {
@@ -80,6 +84,37 @@ function sendToRoomSockets(
   }
 }
 
+function hasActiveSocketInRoom(roomId: string, profileId: string): boolean {
+  const sockets = roomSockets.get(roomId);
+  if (!sockets) return false;
+  for (const sock of sockets) {
+    if (sock.profileId === profileId && sock.readyState === WebSocket.OPEN) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasActiveVoiceSocketInRoom(
+  roomId: string,
+  profileId: string,
+  excludeSocket?: AuthedSocket
+): boolean {
+  const sockets = roomSockets.get(roomId);
+  if (!sockets) return false;
+  for (const sock of sockets) {
+    if (excludeSocket && sock === excludeSocket) continue;
+    if (
+      sock.profileId === profileId &&
+      sock.readyState === WebSocket.OPEN &&
+      sock.voiceRooms?.has(roomId)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function removeSocketFromRoom(ws: AuthedSocket, roomId: string) {
   const sockets = roomSockets.get(roomId);
   if (sockets) {
@@ -90,15 +125,17 @@ function removeSocketFromRoom(ws: AuthedSocket, roomId: string) {
 
   if (ws.voiceRooms?.has(roomId) && ws.profileId) {
     ws.voiceRooms.delete(roomId);
-    const voiceMap = roomVoicePeers.get(roomId);
-    if (voiceMap) {
-      voiceMap.delete(ws.profileId);
-      if (voiceMap.size === 0) roomVoicePeers.delete(roomId);
+    if (!hasActiveVoiceSocketInRoom(roomId, ws.profileId, ws)) {
+      const voiceMap = roomVoicePeers.get(roomId);
+      if (voiceMap) {
+        voiceMap.delete(ws.profileId);
+        if (voiceMap.size === 0) roomVoicePeers.delete(roomId);
+      }
+      broadcastToRoom(roomId, {
+        type: 'webrtc:peer-left',
+        payload: { roomId, userId: ws.profileId, peers: getRoomVoicePeersList(roomId) },
+      });
     }
-    broadcastToRoom(roomId, {
-      type: 'webrtc:peer-left',
-      payload: { roomId, userId: ws.profileId },
-    });
   }
 
   if (ws.profileId) {
@@ -255,6 +292,29 @@ export function attachWebSocketServer(httpServer: HttpServer) {
           }
 
           if (msgType === 'room:wb_stroke') {
+            const nested =
+              payload.stroke && typeof payload.stroke === 'object'
+                ? (payload.stroke as Record<string, unknown>)
+                : payload;
+            const strokeId = typeof nested.strokeId === 'string' ? nested.strokeId.slice(0, 80) : '';
+            if (!strokeId) return;
+            const rawPoints = Array.isArray(nested.points) ? nested.points.slice(0, 260) : [];
+            const points = rawPoints
+              .filter(
+                (pt): pt is { x: number; y: number } =>
+                  Boolean(pt) &&
+                  typeof pt === 'object' &&
+                  Number.isFinite(Number((pt as { x?: unknown }).x)) &&
+                  Number.isFinite(Number((pt as { y?: unknown }).y))
+              )
+              .map((pt) => ({
+                x: Math.round(Number(pt.x) * 10) / 10,
+                y: Math.round(Number(pt.y) * 10) / 10,
+              }));
+            const color = typeof nested.color === 'string' ? nested.color.slice(0, 24) : '#2563eb';
+            const strokeWidth = Math.min(16, Math.max(1, Number(nested.strokeWidth || 3)));
+            const ended = Boolean(nested.ended);
+
             sendToRoomSockets(
               roomId,
               {
@@ -263,11 +323,29 @@ export function attachWebSocketServer(httpServer: HttpServer) {
                   roomId,
                   userId: ws.profileId,
                   displayName: ws.displayName,
-                  stroke: payload.stroke || null,
+                  strokeId,
+                  color,
+                  strokeWidth,
+                  points,
+                  ended,
                 },
               },
               { excludeSocket: ws }
             );
+            return;
+          }
+
+          // Screen sharing is intentionally disabled across Study Rooms
+          if (msgType.startsWith('room:screen:') || msgType.startsWith('webrtc:screen:')) {
+            if (msgType === 'room:screen:start') {
+              safeSend(ws, {
+                type: 'room:screen:rejected',
+                payload: {
+                  roomId,
+                  reason: 'Compartir pantalla está deshabilitado en MyStudent Study Rooms.',
+                },
+              });
+            }
             return;
           }
 
@@ -360,21 +438,23 @@ export function attachWebSocketServer(httpServer: HttpServer) {
           if (msgType === 'webrtc:offer' || msgType === 'webrtc:answer' || msgType === 'webrtc:ice') {
             const targetUserId = typeof payload.targetUserId === 'string' ? payload.targetUserId : '';
             if (!targetUserId) return;
-            sendToRoomSockets(
-              roomId,
-              {
-                type: msgType,
-                payload: {
-                  roomId,
-                  fromUserId: ws.profileId,
-                  fromDisplayName: ws.displayName,
-                  targetUserId,
-                  sdp: payload.sdp,
-                  candidate: payload.candidate,
-                },
+            const signalEvt = {
+              type: msgType,
+              eventId: crypto.randomUUID(),
+              payload: {
+                roomId,
+                fromUserId: ws.profileId,
+                fromDisplayName: ws.displayName,
+                targetUserId,
+                sdp: payload.sdp,
+                candidate: payload.candidate,
               },
-              { targetUserId }
-            );
+            };
+            if (hasActiveSocketInRoom(roomId, targetUserId)) {
+              sendToRoomSockets(roomId, signalEvt, { targetUserId });
+            } else {
+              void publishSupabaseBroadcast(`mystudent-room:${roomId}`, 'mystudent_event', signalEvt);
+            }
           }
         } catch {
           // ignore malformed WS frames
@@ -445,9 +525,10 @@ export function broadcastToConversation(
   void publishSupabaseBroadcast(`mystudent-conv:${conversationId}`, 'mystudent_event', event);
 }
 
-export function broadcastToRoom(roomId: string, event: { type: string; payload: unknown }) {
-  sendToRoomSockets(roomId, event);
-  void publishSupabaseBroadcast(`mystudent-room:${roomId}`, 'mystudent_event', event);
+export function broadcastToRoom(roomId: string, event: { type: string; payload: unknown; eventId?: string }) {
+  const stamped = event.eventId ? event : { ...event, eventId: crypto.randomUUID() };
+  sendToRoomSockets(roomId, stamped);
+  void publishSupabaseBroadcast(`mystudent-room:${roomId}`, 'mystudent_event', stamped);
 }
 
 export function forceRemoveUserFromRoomRealtime(roomId: string, targetUserId: string, reason?: string) {

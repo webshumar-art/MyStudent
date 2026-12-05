@@ -12,12 +12,7 @@ import {
   studyRooms,
   uploadedFiles,
 } from '../../db/schema.ts';
-import {
-  finalizeReservation,
-  reserveCreditsForOperation,
-} from '../ai/AICreditService.ts';
-import { resolveModelForOperation } from '../ai/AIModelRouter.ts';
-import { recordUsageAndEvaluateBudget } from '../ai/AIUsageService.ts';
+import { executeGatewayStream, executeGatewayText } from '../ai/AIGateway.ts';
 import {
   parseJsonSafe,
   validateAndNormalizeSingleBlock,
@@ -26,13 +21,14 @@ import {
 } from '../ai/MyStudentAIEngine.ts';
 import type {
   AIChatHistoryItem,
+  AIGatewayResult,
+  AIGatewayStatusUpdate,
   AIOperationKey,
   ResolvedDocumentInput,
   WhiteboardBlock,
   WhiteboardDiscipline,
   WhiteboardLesson,
 } from '../ai/types.ts';
-import { getUserEntitlements } from '../billing/PlanEntitlementService.ts';
 import { broadcastToRoom } from '../realtime.ts';
 import { getSmartStudySchemaStatus } from '../smartStudySchema.ts';
 import { getSupabaseAdminClient } from '../supabase-admin.ts';
@@ -178,18 +174,24 @@ export async function getRoomIsolatedAIContext(roomId: string) {
     throw new Error('Sala de estudio no encontrada.');
   }
 
+  const schemaStatus = await getSmartStudySchemaStatus();
   let sharedConvId = room.sharedAiConversationId;
   if (!sharedConvId) {
+    const convValues: Record<string, unknown> = {
+      userId: room.creatorId,
+      subjectId: null,
+      title: `Sala: ${room.name}`,
+      mode: 'TUTOR',
+      educationLevel: room.educationLevel || '',
+      course: '',
+    };
+    if (schemaStatus.aiConvScoped) {
+      convValues.scope = 'STUDY_ROOM';
+      convValues.roomId = roomId;
+    }
     const [createdConv] = await db
       .insert(aiConversations)
-      .values({
-        userId: room.creatorId,
-        subjectId: null,
-        title: `Sala: ${room.name}`,
-        mode: 'TUTOR',
-        educationLevel: room.educationLevel || '',
-        course: '',
-      })
+      .values(convValues as typeof aiConversations.$inferInsert)
       .returning();
     sharedConvId = createdConv.id;
     await db
@@ -338,12 +340,16 @@ export async function streamRoomAIChat(params: {
   message: string;
   mode?: string;
   materialIds?: string[];
+  idempotencyKey?: string;
   signal: AbortSignal;
+  onStatus?: (update: AIGatewayStatusUpdate) => void;
   onMeta: (meta: {
     conversationId: string;
     userMessageId: string;
     mode: RoomAIMode;
     modelUsed: string;
+    providerKey?: string;
+    jobId?: string | null;
     creditsCharged: number;
     creditsRemaining: number;
   }) => void;
@@ -360,11 +366,10 @@ export async function streamRoomAIChat(params: {
   const effectivePrompt = promptText || 'Analiza el material compartido y explícalo al grupo.';
   const aiMode = inferRoomAIMode(effectivePrompt, params.mode);
 
-  const [roomCtx, { docs, matTitles }, schemaStatus, entitlements] = await Promise.all([
+  const [roomCtx, { docs, matTitles }, schemaStatus] = await Promise.all([
     getRoomIsolatedAIContext(params.roomId),
     resolveRoomMaterialsForAI(params.roomId, matIds),
     getSmartStudySchemaStatus(),
-    getUserEntitlements(params.requesterUserId),
   ]);
 
   const operationKey: AIOperationKey =
@@ -377,64 +382,6 @@ export async function streamRoomAIChat(params: {
       : aiMode === 'PROPOSE_TASKS'
       ? 'study_plan'
       : 'chat';
-
-  const routed = await resolveModelForOperation({
-    operationKey,
-    documents: docs,
-    allowedModelTiers: entitlements.features.allowedModelTiers,
-  });
-
-  const reservation = await reserveCreditsForOperation(params.requesterUserId, operationKey);
-  const startedAt = Date.now();
-
-  const insertUserValues: Record<string, unknown> = {
-    conversationId: roomCtx.sharedConvId,
-    userId: params.requesterUserId,
-    role: 'user',
-    content: effectivePrompt,
-    attachmentIds: docs.map((d) => d.id),
-    attachmentNames: matTitles,
-    operationKey,
-  };
-  if (schemaStatus.aiMessagesExtended) {
-    insertUserValues.intent = aiMode;
-  }
-
-  const [userMsg] = await db
-    .insert(aiMessages)
-    .values(insertUserValues as typeof aiMessages.$inferInsert)
-    .returning();
-
-  broadcastToRoom(params.roomId, {
-    type: 'room:ai:user_message',
-    payload: {
-      roomId: params.roomId,
-      message: {
-        id: userMsg.id,
-        conversationId: roomCtx.sharedConvId,
-        userId: params.requesterUserId,
-        authorName: params.requesterDisplayName,
-        role: 'user',
-        content: userMsg.content,
-        attachmentNames: matTitles,
-        modelUsed: '',
-        intent: aiMode,
-        structuredPayload: {},
-        creditsCharged: 0,
-        status: 'COMPLETED',
-        createdAt: userMsg.createdAt.toISOString(),
-      },
-    },
-  });
-
-  params.onMeta({
-    conversationId: roomCtx.sharedConvId,
-    userMessageId: userMsg.id,
-    mode: aiMode,
-    modelUsed: routed.model.modelKey,
-    creditsCharged: reservation.creditCost,
-    creditsRemaining: reservation.creditsAfterDebit,
-  });
 
   const previousRows = await db
     .select({ role: aiMessages.role, content: aiMessages.content, status: aiMessages.status })
@@ -458,6 +405,134 @@ export async function streamRoomAIChat(params: {
     roomCtx.room.language
   );
 
+  const streamId = `ai-${Date.now()}`;
+  let userMsg: typeof aiMessages.$inferSelect | null = null;
+  let metaSent = false;
+  let lastModelKey = '';
+  let lastProviderKey = '';
+  let lastJobId: string | null = null;
+
+  const ensureUserMessageAndMeta = async (modelKey = lastModelKey, providerKey = lastProviderKey, jobId = lastJobId) => {
+    if (!userMsg) {
+      const insertUserValues: Record<string, unknown> = {
+        conversationId: roomCtx.sharedConvId,
+        userId: params.requesterUserId,
+        role: 'user',
+        content: effectivePrompt,
+        attachmentIds: docs.map((d) => d.id),
+        attachmentNames: matTitles,
+        operationKey,
+      };
+      if (schemaStatus.aiMessagesExtended) {
+        insertUserValues.intent = aiMode;
+      }
+
+      const [created] = await db
+        .insert(aiMessages)
+        .values(insertUserValues as typeof aiMessages.$inferInsert)
+        .returning();
+      userMsg = created;
+
+      broadcastToRoom(params.roomId, {
+        type: 'room:ai:user_message',
+        payload: {
+          roomId: params.roomId,
+          streamId,
+          message: {
+            id: created.id,
+            conversationId: roomCtx.sharedConvId,
+            userId: params.requesterUserId,
+            authorName: params.requesterDisplayName,
+            role: 'user',
+            content: created.content,
+            attachmentNames: matTitles,
+            modelUsed: '',
+            intent: aiMode,
+            structuredPayload: {},
+            creditsCharged: 0,
+            status: 'COMPLETED',
+            createdAt: created.createdAt.toISOString(),
+          },
+        },
+      });
+    }
+
+    if (!metaSent && userMsg) {
+      metaSent = true;
+      params.onMeta({
+        conversationId: roomCtx.sharedConvId,
+        userMessageId: userMsg.id,
+        mode: aiMode,
+        modelUsed: modelKey || 'auto',
+        providerKey: providerKey || undefined,
+        jobId,
+        creditsCharged: 0,
+        creditsRemaining: 0,
+      });
+    }
+  };
+
+  let initPromise: Promise<void> | null = null;
+  const pendingRoomDeltas: string[] = [];
+  let initCompleted = false;
+
+  const ensureInitializedOnce = (modelKey?: string, providerKey?: string, jobId?: string | null) => {
+    if (!initPromise) {
+      initPromise = ensureUserMessageAndMeta(modelKey, providerKey, jobId).then(() => {
+        initCompleted = true;
+        if (pendingRoomDeltas.length > 0) {
+          const flushed = pendingRoomDeltas.splice(0).join('');
+          if (flushed) {
+            broadcastToRoom(params.roomId, {
+              type: 'room:ai:delta',
+              payload: { roomId: params.roomId, streamId, delta: flushed },
+            });
+          }
+        }
+      });
+    }
+    return initPromise;
+  };
+
+  const emitRoomDelta = (delta: string) => {
+    if (!delta) return;
+    if (!initCompleted) {
+      pendingRoomDeltas.push(delta);
+      return;
+    }
+    broadcastToRoom(params.roomId, {
+      type: 'room:ai:delta',
+      payload: { roomId: params.roomId, streamId, delta },
+    });
+  };
+
+  const handleStatus = (update: AIGatewayStatusUpdate) => {
+    if (update.modelKey) lastModelKey = update.modelKey;
+    if (update.providerKey) lastProviderKey = update.providerKey;
+    if (update.jobId) lastJobId = update.jobId;
+    params.onStatus?.(update);
+
+    if (update.status === 'PROCESSING') {
+      void ensureInitializedOnce(update.modelKey, update.providerKey, update.jobId);
+    }
+
+    if (['VALIDATING', 'QUEUED', 'PROCESSING', 'RECOVERING'].includes(update.status)) {
+      broadcastToRoom(params.roomId, {
+        type: 'room:ai:status',
+        payload: {
+          roomId: params.roomId,
+          streamId,
+          status: update.status,
+          detail: update.detail || '',
+          providerKey: update.providerKey,
+          modelKey: update.modelKey,
+          requesterUserId: params.requesterUserId,
+          requesterName: params.requesterDisplayName,
+        },
+      });
+    }
+  };
+
   let fullReply = '';
   let inputTokens = 0;
   let outputTokens = 0;
@@ -466,8 +541,7 @@ export async function streamRoomAIChat(params: {
   let errorCode = '';
   let errorMsg = '';
   let structuredPayload: Record<string, unknown> | undefined;
-
-  const streamId = `ai-${Date.now()}`;
+  let gwResult: AIGatewayResult | null = null;
 
   try {
     if (aiMode === 'WHITEBOARD') {
@@ -522,29 +596,34 @@ export async function streamRoomAIChat(params: {
             const chunk = String(obj.text);
             fullReply += (fullReply ? '\n' : '') + chunk;
             params.onDelta(chunk);
-            broadcastToRoom(params.roomId, {
-              type: 'room:ai:delta',
-              payload: { roomId: params.roomId, streamId, delta: chunk },
-            });
+            emitRoomDelta(chunk);
           }
         } catch {
           // handled at end fallback
         }
       };
 
-      const result = await routed.adapter.generateStream(
+      gwResult = await executeGatewayStream(
         {
-          modelKey: routed.model.modelKey,
+          meta: {
+            userId: params.requesterUserId,
+            initiatorUserId: params.requesterUserId,
+            roomId: params.roomId,
+            scope: 'STUDY_ROOM',
+            operationKey,
+            idempotencyKey: params.idempotencyKey,
+            signal: params.signal,
+            onStatus: handleStatus,
+          },
           systemInstruction: wbSystemInstruction,
           prompt: wbPrompt,
           history,
           documents: docs,
-          maxOutputTokens: Math.min(Math.max(routed.operation.maxOutputTokens, 3000), routed.model.maxOutputTokens),
-          thinkingEffort: routed.model.tier === 'ADVANCED' ? 'medium' : 'low',
-          supportsThinking: routed.model.supportsThinking,
-          signal: params.signal,
+          maxOutputTokens: 4096,
+          thinkingEffort: 'medium',
         },
         (delta) => {
+          void ensureInitializedOnce();
           rawStreamText += delta;
           ndjsonBuffer += delta;
           const lines = ndjsonBuffer.split('\n');
@@ -553,14 +632,19 @@ export async function streamRoomAIChat(params: {
         }
       );
 
-      if (!rawStreamText && result.text) {
-        rawStreamText = result.text;
-        ndjsonBuffer = result.text;
+      await ensureInitializedOnce(gwResult.modelKey, gwResult.providerKey, gwResult.jobId);
+
+      if (!rawStreamText && gwResult.text) {
+        rawStreamText = gwResult.text;
+        ndjsonBuffer = gwResult.text;
       }
       if (ndjsonBuffer.trim()) processLine(ndjsonBuffer);
 
-      inputTokens = result.inputTokens;
-      outputTokens = result.outputTokens;
+      inputTokens = gwResult.inputTokens;
+      outputTokens = gwResult.outputTokens;
+      lastModelKey = gwResult.modelKey;
+      lastProviderKey = gwResult.providerKey;
+      lastJobId = gwResult.jobId;
       if (params.signal.aborted) {
         aborted = true;
         streamStatus = 'ABORTED';
@@ -615,20 +699,42 @@ export async function streamRoomAIChat(params: {
           .returning();
 
         nextVersion = updatedWb?.version || roomCtx.wbVersion + 1;
+        const wbElements = updatedWb?.elementsJson || [];
+        const wbViewport = (updatedWb?.viewportJson as { x: number; y: number; zoom: number } | null) || {
+          x: 0,
+          y: 0,
+          zoom: 1,
+        };
+        const wbUpdatedAt = updatedWb?.updatedAt
+          ? updatedWb.updatedAt.toISOString()
+          : new Date().toISOString();
         params.onWhiteboardLesson?.(finalLesson, nextVersion);
         broadcastToRoom(params.roomId, {
           type: 'room:wb:update',
           payload: {
             roomId: params.roomId,
             version: nextVersion,
+            elementsJson: wbElements,
             aiBlocksJson: finalLesson,
+            viewportJson: wbViewport,
             updatedBy: params.requesterUserId,
             updatedByName: 'MyStudent AI',
+            updatedAt: wbUpdatedAt,
+            state: {
+              roomId: params.roomId,
+              version: nextVersion,
+              elementsJson: wbElements,
+              aiBlocksJson: finalLesson,
+              viewportJson: wbViewport,
+              updatedBy: params.requesterUserId,
+              updatedAt: wbUpdatedAt,
+            },
           },
         });
       }
 
       structuredPayload = {
+        type: 'WHITEBOARD',
         kind: 'WHITEBOARD',
         lesson: finalLesson,
         whiteboardVersion: nextVersion,
@@ -657,20 +763,34 @@ export async function streamRoomAIChat(params: {
         }),
       ].join('\n\n');
 
-      const res = await routed.adapter.generateText({
-        modelKey: routed.model.modelKey,
+      gwResult = await executeGatewayText({
+        meta: {
+          userId: params.requesterUserId,
+          initiatorUserId: params.requesterUserId,
+          roomId: params.roomId,
+          scope: 'STUDY_ROOM',
+          operationKey,
+          idempotencyKey: params.idempotencyKey,
+          signal: params.signal,
+          onStatus: handleStatus,
+        },
         systemInstruction: `${systemHeader}\nGenera entre 4 y 6 preguntas equilibradas adaptadas exclusivamente al contexto de la sala. Devuelve solo JSON válido.`,
         prompt: challengePrompt,
         documents: docs,
-        maxOutputTokens: Math.min(routed.operation.maxOutputTokens, routed.model.maxOutputTokens),
+        maxOutputTokens: 3200,
         thinkingEffort: 'low',
-        supportsThinking: routed.model.supportsThinking,
         jsonMode: true,
       });
 
-      inputTokens = res.inputTokens;
-      outputTokens = res.outputTokens;
-      const parsed = parseJsonSafe<Record<string, unknown>>(res.text);
+      await ensureInitializedOnce(gwResult.modelKey, gwResult.providerKey, gwResult.jobId);
+
+      inputTokens = gwResult.inputTokens;
+      outputTokens = gwResult.outputTokens;
+      lastModelKey = gwResult.modelKey;
+      lastProviderKey = gwResult.providerKey;
+      lastJobId = gwResult.jobId;
+
+      const parsed = parseJsonSafe<Record<string, unknown>>(gwResult.text);
       const rawQs = Array.isArray(parsed.questionsJson) ? parsed.questionsJson : [];
       const normalizedQs: RoomChallengeQuestion[] = rawQs.slice(0, 8).map((q, idx) => {
         const item = q as Record<string, unknown>;
@@ -699,7 +819,12 @@ export async function streamRoomAIChat(params: {
       };
 
       fullReply = `He preparado la propuesta de reto **${draft.title}** (${draft.questionsJson.length} preguntas). Confirma abajo si quieres publicarlo en la sala para todos.`;
-      structuredPayload = { kind: 'CHALLENGE_PROPOSAL', draft };
+      structuredPayload = {
+        type: 'CHALLENGE_PROPOSAL',
+        kind: 'CHALLENGE_PROPOSAL',
+        proposal: draft,
+        draft,
+      };
       params.onDelta(fullReply);
       params.onStructuredPayload?.(structuredPayload);
     } else if (aiMode === 'PROPOSE_TASKS') {
@@ -719,23 +844,37 @@ export async function streamRoomAIChat(params: {
         }),
       ].join('\n\n');
 
-      const res = await routed.adapter.generateText({
-        modelKey: routed.model.modelKey,
+      gwResult = await executeGatewayText({
+        meta: {
+          userId: params.requesterUserId,
+          initiatorUserId: params.requesterUserId,
+          roomId: params.roomId,
+          scope: 'STUDY_ROOM',
+          operationKey,
+          idempotencyKey: params.idempotencyKey,
+          signal: params.signal,
+          onStatus: handleStatus,
+        },
         systemInstruction: `${systemHeader}\nSugiere entre 3 y 5 tareas concretas y accionables para avanzar en grupo. Devuelve solo JSON válido.`,
         prompt: tasksPrompt,
         documents: docs,
-        maxOutputTokens: Math.min(routed.operation.maxOutputTokens, routed.model.maxOutputTokens),
+        maxOutputTokens: 2400,
         thinkingEffort: 'low',
-        supportsThinking: routed.model.supportsThinking,
         jsonMode: true,
       });
 
-      inputTokens = res.inputTokens;
-      outputTokens = res.outputTokens;
+      await ensureInitializedOnce(gwResult.modelKey, gwResult.providerKey, gwResult.jobId);
+
+      inputTokens = gwResult.inputTokens;
+      outputTokens = gwResult.outputTokens;
+      lastModelKey = gwResult.modelKey;
+      lastProviderKey = gwResult.providerKey;
+      lastJobId = gwResult.jobId;
+
       const parsed = parseJsonSafe<{
         summaryNote?: string;
         tasks?: Array<{ title?: string; description?: string; priority?: string }>;
-      }>(res.text);
+      }>(gwResult.text);
 
       const tasksDraft = (Array.isArray(parsed.tasks) ? parsed.tasks : []).slice(0, 6).map((t) => ({
         title: String(t.title || 'Objetivo de estudio').slice(0, 140),
@@ -748,7 +887,11 @@ export async function streamRoomAIChat(params: {
       fullReply =
         parsed.summaryNote ||
         `He preparado ${tasksDraft.length} objetivos propuestos para la sala. Revisa y confirma cuáles quieres añadir a las tareas compartidas.`;
-      structuredPayload = { kind: 'TASKS_PROPOSAL', tasks: tasksDraft };
+      structuredPayload = {
+        type: 'TASKS_PROPOSAL',
+        kind: 'TASKS_PROPOSAL',
+        tasks: tasksDraft,
+      };
       params.onDelta(fullReply);
       params.onStructuredPayload?.(structuredPayload);
     } else {
@@ -759,31 +902,46 @@ export async function streamRoomAIChat(params: {
 
       const fullPrompt = `${roomCtx.contextSummaryText}\n\n${modePrefix}\n${effectivePrompt}`;
 
-      const result = await routed.adapter.generateStream(
+      gwResult = await executeGatewayStream(
         {
-          modelKey: routed.model.modelKey,
+          meta: {
+            userId: params.requesterUserId,
+            initiatorUserId: params.requesterUserId,
+            roomId: params.roomId,
+            scope: 'STUDY_ROOM',
+            operationKey,
+            idempotencyKey: params.idempotencyKey,
+            signal: params.signal,
+            onStatus: handleStatus,
+          },
           systemInstruction: systemHeader,
           prompt: fullPrompt,
           history,
           documents: docs,
-          maxOutputTokens: Math.min(routed.operation.maxOutputTokens, routed.model.maxOutputTokens),
-          thinkingEffort: routed.model.tier === 'ADVANCED' ? 'medium' : 'low',
-          supportsThinking: routed.model.supportsThinking,
-          signal: params.signal,
+          maxOutputTokens: 3500,
+          thinkingEffort: 'low',
         },
         (delta) => {
+          void ensureInitializedOnce();
           fullReply += delta;
           params.onDelta(delta);
-          broadcastToRoom(params.roomId, {
-            type: 'room:ai:delta',
-            payload: { roomId: params.roomId, streamId, delta },
-          });
+          emitRoomDelta(delta);
         }
       );
 
-      if (!fullReply && result.text) fullReply = result.text;
-      inputTokens = result.inputTokens;
-      outputTokens = result.outputTokens;
+      await ensureInitializedOnce(gwResult.modelKey, gwResult.providerKey, gwResult.jobId);
+
+      if (!fullReply && gwResult.text) fullReply = gwResult.text;
+      if (!fullReply.trim() && !params.signal.aborted) {
+        fullReply = 'No he recibido contenido suficiente del proveedor para esta consulta. Intenta reformularla o añadir más contexto.';
+        params.onDelta(fullReply);
+        emitRoomDelta(fullReply);
+      }
+      inputTokens = gwResult.inputTokens;
+      outputTokens = gwResult.outputTokens;
+      lastModelKey = gwResult.modelKey;
+      lastProviderKey = gwResult.providerKey;
+      lastJobId = gwResult.jobId;
       if (params.signal.aborted) {
         aborted = true;
         streamStatus = 'ABORTED';
@@ -799,44 +957,38 @@ export async function streamRoomAIChat(params: {
       errorCode = code;
       errorMsg = err instanceof Error ? err.message : 'Error al generar respuesta grupal de IA.';
     }
-  } finally {
-    const hasContent = fullReply.trim().length > 0;
-    const shouldRefund = streamStatus === 'ERROR' || (streamStatus === 'ABORTED' && !hasContent);
-    await finalizeReservation(reservation, {
-      refund: shouldRefund,
-      reason:
-        streamStatus === 'ERROR'
-          ? `Reembolso IA sala (${errorCode})`
-          : 'Reembolso por cancelación antes de respuesta en sala',
-    });
-
-    await recordUsageAndEvaluateBudget({
-      userId: params.requesterUserId,
-      operationKey,
-      providerKey: routed.providerKey,
-      modelKey: routed.model.modelKey,
-      inputCostPer1mUsd: routed.model.inputCostPer1mUsd,
-      outputCostPer1mUsd: routed.model.outputCostPer1mUsd,
-      inputTokens,
-      outputTokens,
-      creditsCharged: shouldRefund ? 0 : reservation.creditCost,
-      latencyMs: Date.now() - startedAt,
-      status: streamStatus,
-      errorCode,
-    });
   }
 
-  const finalCreditsCharged =
-    streamStatus === 'ERROR' || (streamStatus === 'ABORTED' && !fullReply.trim())
-      ? 0
-      : reservation.creditCost;
+  if (initPromise) {
+    try {
+      await initPromise;
+    } catch {
+      // ignore init race error if pre-flight failed
+    }
+  }
+
+  // If failure or immediate abort happened before userMsg/response existed, avoid inserting invisible ghost bubbles
+  if ((streamStatus === 'ERROR' || (streamStatus === 'ABORTED' && !fullReply.trim())) && !userMsg) {
+    const e = new Error(errorMsg || 'No se pudo completar la consulta en la sala.') as Error & { code?: string };
+    e.code = errorCode || (streamStatus === 'ABORTED' ? 'ABORTED' : 'PROVIDER_ERROR');
+    throw e;
+  }
+
+  if (streamStatus === 'ABORTED' && !fullReply.trim()) {
+    fullReply = '_Generación detenida antes de completarse._';
+  }
+  if (streamStatus === 'ERROR' && !fullReply.trim()) {
+    fullReply = `No se pudo completar la respuesta de MyStudent AI: ${errorMsg || 'Error temporal del proveedor.'}`;
+  }
+
+  const finalCreditsCharged = gwResult ? gwResult.creditsCharged : 0;
 
   const insertAssistantValues: Record<string, unknown> = {
     conversationId: roomCtx.sharedConvId,
     userId: params.requesterUserId,
     role: 'assistant',
     content: fullReply,
-    modelUsed: routed.model.modelKey,
+    modelUsed: gwResult?.modelKey || lastModelKey || 'unavailable',
     operationKey,
     creditsCharged: finalCreditsCharged,
     inputTokens,
@@ -860,29 +1012,41 @@ export async function streamRoomAIChat(params: {
     .set({ lastMessageAt: new Date(), updatedAt: new Date() })
     .where(eq(aiConversations.id, roomCtx.sharedConvId));
 
-  broadcastToRoom(params.roomId, {
-    type: 'room:ai:done',
-    payload: {
-      roomId: params.roomId,
-      streamId,
-      message: {
-        id: assistantMsg.id,
-        conversationId: roomCtx.sharedConvId,
-        userId: params.requesterUserId,
-        authorName: 'MyStudent AI',
-        role: 'assistant',
-        content: assistantMsg.content,
-        attachmentNames: [],
-        modelUsed: assistantMsg.modelUsed,
-        intent: aiMode,
-        structuredPayload: structuredPayload || {},
-        creditsCharged: finalCreditsCharged,
-        status: assistantMsg.status,
-        errorMessage: assistantMsg.errorMessage,
-        createdAt: assistantMsg.createdAt.toISOString(),
+  if (streamStatus === 'ERROR') {
+    broadcastToRoom(params.roomId, {
+      type: 'room:ai:error',
+      payload: {
+        roomId: params.roomId,
+        streamId,
+        error: errorMsg,
+        code: errorCode,
       },
-    },
-  });
+    });
+  } else {
+    broadcastToRoom(params.roomId, {
+      type: 'room:ai:done',
+      payload: {
+        roomId: params.roomId,
+        streamId,
+        message: {
+          id: assistantMsg.id,
+          conversationId: roomCtx.sharedConvId,
+          userId: params.requesterUserId,
+          authorName: 'MyStudent AI',
+          role: 'assistant',
+          content: assistantMsg.content,
+          attachmentNames: [],
+          modelUsed: assistantMsg.modelUsed,
+          intent: aiMode,
+          structuredPayload: structuredPayload || {},
+          creditsCharged: finalCreditsCharged,
+          status: assistantMsg.status,
+          errorMessage: assistantMsg.errorMessage,
+          createdAt: assistantMsg.createdAt.toISOString(),
+        },
+      },
+    });
+  }
 
   if (streamStatus === 'ERROR') {
     const e = new Error(errorMsg) as Error & { code?: string };
@@ -894,13 +1058,19 @@ export async function streamRoomAIChat(params: {
     conversationId: roomCtx.sharedConvId,
     assistantMessageId: assistantMsg.id,
     mode: aiMode,
-    modelUsed: routed.model.modelKey,
+    modelUsed: gwResult?.modelKey || lastModelKey,
+    providerKey: gwResult?.providerKey || lastProviderKey,
+    jobId: gwResult?.jobId || lastJobId,
+    attempts: gwResult?.attempts || 1,
+    fallbackUsed: gwResult?.fallbackUsed || false,
     creditsCharged: finalCreditsCharged,
+    creditsRemaining: gwResult?.creditsRemaining,
     aborted,
   };
 }
 
 export async function gradeRoomChallengeAttempt(params: {
+  roomId?: string;
   requesterUserId: string;
   challengeTitle: string;
   questions: RoomChallengeQuestion[];
@@ -949,15 +1119,9 @@ export async function gradeRoomChallengeAttempt(params: {
     }
   }
 
-  // Evaluate SHORT_ANSWER questions with AI when present
+  // Evaluate SHORT_ANSWER questions with central AIGateway when present (zero extra credit charge)
   if (shortAnswerIndices.length > 0) {
     try {
-      const entitlements = await getUserEntitlements(params.requesterUserId);
-      const routed = await resolveModelForOperation({
-        operationKey: 'homework',
-        allowedModelTiers: entitlements.features.allowedModelTiers,
-      });
-
       const itemsForAI = shortAnswerIndices.map((idx) => {
         const q = qs.find((x) => x.index === idx)!;
         return {
@@ -969,8 +1133,15 @@ export async function gradeRoomChallengeAttempt(params: {
         };
       });
 
-      const res = await routed.adapter.generateText({
-        modelKey: routed.model.modelKey,
+      const res = await executeGatewayText({
+        meta: {
+          userId: params.requesterUserId,
+          initiatorUserId: params.requesterUserId,
+          roomId: params.roomId,
+          scope: 'STUDY_ROOM',
+          operationKey: 'homework',
+          skipCreditCharge: true,
+        },
         systemInstruction:
           'Evalúa respuestas cortas académicas de estudiantes en español de forma justa y pedagógica. Devuelve exclusivamente JSON válido.',
         prompt: [
@@ -980,7 +1151,6 @@ export async function gradeRoomChallengeAttempt(params: {
         ].join('\n\n'),
         maxOutputTokens: 1400,
         thinkingEffort: 'low',
-        supportsThinking: routed.model.supportsThinking,
         jsonMode: true,
       });
 

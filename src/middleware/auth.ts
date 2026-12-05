@@ -1,7 +1,13 @@
 import type { Request, Response, NextFunction } from 'express';
 import { eq } from 'drizzle-orm';
-import { db, getDbConnectionErrorMessage } from '../db/index.ts';
-import { profiles } from '../db/schema.ts';
+import {
+  db,
+  getDbConnectionErrorMessage,
+  isDatabaseConfigured,
+  isDatabaseOfflineError,
+  markDatabaseOffline,
+} from '../db/index.ts';
+import { DEFAULT_PRIVACY_SETTINGS, profiles } from '../db/schema.ts';
 import { verifySupabaseToken } from '../services/supabase-admin.ts';
 
 export type UserRole = 'STUDENT' | 'MODERATOR' | 'ADMIN' | 'SUPERADMIN';
@@ -31,6 +37,33 @@ export function isStaffRole(role?: string | null): boolean {
   return role === 'SUPERADMIN' || role === 'ADMIN' || role === 'MODERATOR';
 }
 
+const mockProfilesByUid = new Map<string, ProfileRecord>();
+const mockProfilesById = new Map<string, ProfileRecord>();
+
+export function updateMockProfileById(
+  id: string,
+  patch: Partial<ProfileRecord>
+): ProfileRecord | null {
+  const existing = mockProfilesById.get(id);
+  if (!existing) return null;
+  const updated: ProfileRecord = {
+    ...existing,
+    ...patch,
+    updatedAt: new Date(),
+  };
+  mockProfilesById.set(id, updated);
+  mockProfilesByUid.set(updated.uid, updated);
+  return updated;
+}
+
+export function deleteMockProfileById(id: string): void {
+  const existing = mockProfilesById.get(id);
+  if (existing) {
+    mockProfilesByUid.delete(existing.uid);
+    mockProfilesById.delete(id);
+  }
+}
+
 export async function getOrCreateProfile(
   uid: string,
   email: string,
@@ -58,6 +91,77 @@ export async function getOrCreateProfile(
   const metaEducationLevel =
     typeof metadata?.education_level === 'string' ? metadata.education_level.trim() : '';
   const metaCourse = typeof metadata?.course === 'string' ? metadata.course.trim() : '';
+
+  const getOrCreateMockProfile = (): ProfileRecord => {
+    const existingMock = mockProfilesByUid.get(uid);
+    if (existingMock) {
+      const updatedMock: ProfileRecord = {
+        ...existingMock,
+        email: safeEmail,
+        emailVerified,
+        lastActiveAt: new Date(),
+      };
+      mockProfilesByUid.set(uid, updatedMock);
+      mockProfilesById.set(updatedMock.id, updatedMock);
+      return updatedMock;
+    }
+
+    const now = new Date();
+    const validMetaUsername = /^[a-z0-9_]{3,24}$/.test(metaUsername) ? metaUsername : null;
+    const createdMock: ProfileRecord = {
+      id: uid,
+      uid,
+      email: safeEmail,
+      username: validMetaUsername,
+      firstName,
+      lastName,
+      displayName,
+      bio: '',
+      avatarUrl: picture || null,
+      educationLevel: metaEducationLevel || 'ESO',
+      course: metaCourse || '',
+      role: 'STUDENT',
+      status: 'ACTIVE',
+      statusReason: '',
+      suspendedUntil: null,
+      blockedAt: null,
+      emailVerified,
+      xp: 0,
+      level: 1,
+      rankTitle: 'Aprendiz',
+      streakDays: 0,
+      bestStreakDays: 0,
+      lastActivityDate: null,
+      studyCoins: 0,
+      equippedFrameId: null,
+      equippedBadgeId: null,
+      equippedThemeId: null,
+      equippedDecorationId: null,
+      featuredAchievementIds: [],
+      preferredLocale: 'es',
+      onboardingCompleted: false,
+      onboardingStep: 1,
+      referredById: null,
+      scheduleShowWeekends: false,
+      birthDate: null,
+      ageTier: 'UNDECLARED',
+      schoolName: '',
+      privacySettings: DEFAULT_PRIVACY_SETTINGS,
+      under14AccessLocked: false,
+      accountDeletionRequestedAt: null,
+      accountDeletionScheduledFor: null,
+      lastActiveAt: now,
+      createdAt: now,
+      updatedAt: now,
+    };
+    mockProfilesByUid.set(uid, createdMock);
+    mockProfilesById.set(createdMock.id, createdMock);
+    return createdMock;
+  };
+
+  if (!isDatabaseConfigured()) {
+    return getOrCreateMockProfile();
+  }
 
   try {
     const existing = await db.select().from(profiles).where(eq(profiles.uid, uid)).limit(1);
@@ -121,6 +225,10 @@ export async function getOrCreateProfile(
 
     return created;
   } catch (error) {
+    if (isDatabaseOfflineError(error)) {
+      markDatabaseOffline(error);
+      return getOrCreateMockProfile();
+    }
     console.error('Database error in getOrCreateProfile:', error);
     const msg = getDbConnectionErrorMessage(error);
     const err = new Error(msg, { cause: error }) as Error & { isDbError?: boolean };

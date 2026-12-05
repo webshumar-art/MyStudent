@@ -1,4 +1,43 @@
-export type AIProviderKey = 'gemini' | 'openai';
+export const ALL_AI_PROVIDER_KEYS = [
+  'gemini',
+  'openai',
+  'groq',
+  'cerebras',
+  'anthropic',
+  'mistral',
+  'cloudflare',
+  'openrouter',
+  'ollama',
+] as const;
+
+export type AIProviderKey = (typeof ALL_AI_PROVIDER_KEYS)[number];
+
+export interface OllamaRuntimeConfig {
+  baseUrl: string;
+  defaultModel: string;
+  hasAuthToken: boolean;
+  source: 'env' | 'database' | 'default';
+  updatedAt?: string | null;
+}
+
+export interface OllamaDiscoveredModel {
+  name: string;
+  model: string;
+  size?: number;
+  parameterSize?: string;
+  family?: string;
+  modifiedAt?: string;
+}
+
+export interface AIProviderTestResult {
+  ok: boolean;
+  providerKey: AIProviderKey;
+  configured: boolean;
+  latencyMs: number;
+  modelTested?: string;
+  detail?: string;
+  error?: string;
+}
 
 export type AIOperationKey =
   | 'chat'
@@ -12,6 +51,29 @@ export type AIOperationKey =
   | 'diagnostic';
 
 export type ThinkingEffort = 'low' | 'medium' | 'high';
+
+export type AIQueueStatus =
+  | 'RECEIVED'
+  | 'VALIDATING'
+  | 'QUEUED'
+  | 'PROCESSING'
+  | 'RECOVERING'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'CANCELLED'
+  | 'EXPIRED';
+
+export type AIJobScope = 'PERSONAL' | 'STUDY_ROOM' | 'DAILY_LOG';
+
+export type AICircuitState = 'CLOSED' | 'OPEN' | 'HALF_OPEN';
+
+export interface AIProviderError extends Error {
+  code?: string;
+  httpStatus?: number;
+  retryable?: boolean;
+  retryAfterMs?: number;
+  providerKey?: AIProviderKey;
+}
 
 export interface ResolvedDocumentInput {
   id: string;
@@ -48,7 +110,12 @@ export interface AIProviderResult {
 }
 
 export interface AIStreamEvent {
-  type: 'delta' | 'done';
+  type: 'status' | 'delta' | 'done';
+  status?: AIQueueStatus;
+  detail?: string;
+  modelKey?: string;
+  providerKey?: AIProviderKey;
+  attempt?: number;
   textDelta?: string;
   fullText?: string;
   inputTokens?: number;
@@ -63,6 +130,40 @@ export interface AIProviderAdapter {
     input: AIProviderGenerateInput,
     onDelta: (delta: string) => void
   ): Promise<AIProviderResult>;
+}
+
+export interface AIGatewayStatusUpdate {
+  status: AIQueueStatus;
+  jobId?: string;
+  providerKey?: AIProviderKey;
+  modelKey?: string;
+  attempt?: number;
+  detail?: string;
+}
+
+export interface AIGatewayExecutionMeta {
+  userId: string;
+  initiatorUserId?: string;
+  roomId?: string;
+  scope?: AIJobScope;
+  operationKey: AIOperationKey;
+  idempotencyKey?: string;
+  priority?: number;
+  allowedModelTiers?: string[];
+  skipCreditCharge?: boolean;
+  signal?: AbortSignal;
+  onStatus?: (update: AIGatewayStatusUpdate) => void;
+}
+
+export interface AIGatewayResult extends AIProviderResult {
+  jobId: string | null;
+  providerKey: AIProviderKey;
+  modelKey: string;
+  creditsCharged: number;
+  creditsRemaining: number;
+  attempts: number;
+  fallbackUsed: boolean;
+  latencyMs: number;
 }
 
 export interface AcademicContextSnapshot {

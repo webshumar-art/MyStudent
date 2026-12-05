@@ -1,5 +1,5 @@
 import { eq, sql } from 'drizzle-orm';
-import { db } from '../db/index.ts';
+import { db, isDatabaseConfigured } from '../db/index.ts';
 import {
   academyLessons,
   academyModules,
@@ -1940,6 +1940,7 @@ let academyLegalSeeded = false;
 let inFlightSeed: Promise<void> | null = null;
 
 export async function ensureAcademyAndLegalCatalogs(): Promise<void> {
+  if (!isDatabaseConfigured()) return;
   if (academyLegalSeeded) return;
   if (inFlightSeed) return inFlightSeed;
 

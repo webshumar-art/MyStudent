@@ -62,70 +62,72 @@ export function AcademicAnalytics({
     <div className="space-y-6">
       {/* Top Metric Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
-          <div className="flex items-center justify-between text-xs text-slate-500">
+        <div className="glass-panel rounded-2xl p-4 sm:p-5">
+          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
             <span>Finalización de tareas</span>
-            <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
           </div>
           <p className="mt-2 font-mono text-2xl font-semibold tabular-nums text-slate-900 dark:text-white">
             {tasks.completionRate}%
           </p>
-          <p className="mt-1 text-xs text-slate-500 tabular-nums">
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
             {tasks.completed} de {tasks.total} completadas
           </p>
         </div>
 
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
-          <div className="flex items-center justify-between text-xs text-slate-500">
+        <div className="glass-panel rounded-2xl p-4 sm:p-5">
+          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
             <span>Tareas pendientes</span>
-            <BarChart3 className="w-4 h-4 text-amber-600" />
+            <BarChart3 className="w-4 h-4 text-amber-600 dark:text-amber-400" />
           </div>
           <p className="mt-2 font-mono text-2xl font-semibold tabular-nums text-slate-900 dark:text-white">
             {tasks.pending + tasks.inProgress}
           </p>
-          <p className="mt-1 text-xs text-slate-500 tabular-nums">
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
             {tasks.inProgress} en progreso · {tasks.pending} pendientes
           </p>
         </div>
 
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
-          <div className="flex items-center justify-between text-xs text-slate-500">
+        <div className="glass-panel rounded-2xl p-4 sm:p-5">
+          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
             <span>Apuntes guardados</span>
-            <FileText className="w-4 h-4 text-blue-600" />
+            <FileText className="w-4 h-4 text-blue-600 dark:text-blue-400" />
           </div>
           <p className="mt-2 font-mono text-2xl font-semibold tabular-nums text-slate-900 dark:text-white">
             {analytics.notesCount}
           </p>
-          <p className="mt-1 text-xs text-slate-500">Biblioteca personal</p>
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">Biblioteca personal</p>
         </div>
 
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
-          <div className="flex items-center justify-between text-xs text-slate-500">
+        <div className="glass-panel rounded-2xl p-4 sm:p-5">
+          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
             <span>Exámenes registrados</span>
             <GraduationCap className="w-4 h-4 text-slate-600 dark:text-slate-400" />
           </div>
           <p className="mt-2 font-mono text-2xl font-semibold tabular-nums text-slate-900 dark:text-white">
             {analytics.examsCount}
           </p>
-          <p className="mt-1 text-xs text-slate-500">Evaluaciones totales</p>
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">Evaluaciones totales</p>
         </div>
       </div>
 
       {/* Charts Row */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Grade Evolution Chart */}
-        <section className="lg:col-span-7 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6">
+        <section className="lg:col-span-7 glass-panel rounded-2xl p-5 sm:p-6">
           <div className="flex items-center justify-between mb-4">
             <div>
               <h3 className="text-base font-semibold text-slate-900 dark:text-white">
                 Evolución de calificaciones
               </h3>
-              <p className="text-xs text-slate-500">Notas normalizadas sobre 10 en orden cronológico</p>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Notas normalizadas sobre 10 en orden cronológico
+              </p>
             </div>
             <button
               type="button"
               onClick={() => onJumpTab('grades')}
-              className="text-xs font-medium text-blue-600 hover:underline"
+              className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap"
             >
               Registrar nota
             </button>
@@ -201,7 +203,7 @@ export function AcademicAnalytics({
         </section>
 
         {/* Progress by Subject */}
-        <section className="lg:col-span-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6">
+        <section className="lg:col-span-5 glass-panel rounded-2xl p-5 sm:p-6">
           <div className="flex items-center justify-between mb-4">
             <h3 className="text-base font-semibold text-slate-900 dark:text-white">
               Progreso por asignatura
@@ -209,9 +211,9 @@ export function AcademicAnalytics({
             <button
               type="button"
               onClick={() => onJumpTab('subjects')}
-              className="text-xs font-medium text-blue-600 hover:underline"
+              className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap"
             >
-              Asignaturas
+              Ver asignaturas
             </button>
           </div>
 
@@ -240,12 +242,12 @@ export function AcademicAnalytics({
                           {sp.name}
                         </span>
                       </div>
-                      <span className="font-mono text-xs tabular-nums text-slate-500 shrink-0">
+                      <span className="font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400 shrink-0">
                         {sp.averageOnTen !== null ? `Media ${sp.averageOnTen}` : 'Sin notas'} ·{' '}
                         {sp.completedTasks}/{sp.totalTasks} tareas
                       </span>
                     </div>
-                    <div className="h-2 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                    <div className="h-2 w-full rounded-full bg-slate-200/70 dark:bg-slate-800 overflow-hidden">
                       <div
                         className="h-full rounded-full transition-all"
                         style={{ width: `${pct}%`, backgroundColor: sp.color }}

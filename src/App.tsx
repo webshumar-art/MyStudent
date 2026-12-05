@@ -3,9 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { Suspense, lazy, useEffect, useState } from 'react';
-import { Analytics } from '@vercel/analytics/react';
-import { SpeedInsights } from '@vercel/speed-insights/react';
+import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
+
+const Analytics = () => null;
+const SpeedInsights = () => null;
 import {
   AlertTriangle,
   BookOpen,
@@ -18,6 +19,8 @@ import {
 } from 'lucide-react';
 import { AuthProvider, useAuth } from './contexts/AuthContext.tsx';
 import { ToastProvider, useToast } from './contexts/ToastContext.tsx';
+import { VoiceCallProvider } from './contexts/VoiceCallContext.tsx';
+import { GlobalAudioProvider } from './contexts/GlobalAudioContext.tsx';
 import { LoadingState } from './components/ui/LoadingState.tsx';
 import { AppShell } from './components/layout/AppShell.tsx';
 import { LandingView } from './modules/landing/LandingView.tsx';
@@ -25,60 +28,37 @@ import { AuthView } from './modules/auth/AuthView.tsx';
 import { OnboardingView } from './modules/auth/OnboardingView.tsx';
 import { DashboardView } from './modules/dashboard/DashboardView.tsx';
 import { CookieConsentBanner } from './components/legal/CookieConsentBanner.tsx';
+import { FloatingVoiceWidget } from './components/voice/FloatingVoiceWidget.tsx';
+import { GlobalAudioPlayer } from './components/audio/GlobalAudioPlayer.tsx';
+import { OfflineIndicator } from './components/pwa/OfflineIndicator.tsx';
 import { apiFetch } from './lib/api.ts';
-import type { AppRoute } from './types/mystudent.ts';
+import {
+  buildPathForTarget,
+  normalizeRouteTarget,
+  parsePathnameToTarget,
+} from './lib/routing.ts';
+import type { AnyAppRoute, AppRoute } from './types/mystudent.ts';
 import type { AIToolTab } from './modules/ai/types.ts';
 
-const AcademicView = lazy(() =>
-  import('./modules/academic/AcademicView.tsx').then((m) => ({ default: m.AcademicView }))
+const StudyHubView = lazy(() =>
+  import('./modules/study/StudyHubView.tsx').then((m) => ({ default: m.StudyHubView }))
 );
-const ClassesView = lazy(() =>
-  import('./modules/classes/ClassesView.tsx').then((m) => ({ default: m.ClassesView }))
+const CommunityHubView = lazy(() =>
+  import('./modules/community/CommunityHubView.tsx').then((m) => ({
+    default: m.CommunityHubView,
+  }))
 );
-const SocialView = lazy(() =>
-  import('./modules/social/SocialView.tsx').then((m) => ({ default: m.SocialView }))
-);
-const MessagesView = lazy(() =>
-  import('./modules/social/MessagesView.tsx').then((m) => ({ default: m.MessagesView }))
-);
-const GamificationView = lazy(() =>
-  import('./modules/gamification/GamificationView.tsx').then((m) => ({ default: m.GamificationView }))
-);
-const SupportView = lazy(() =>
-  import('./modules/support/SupportView.tsx').then((m) => ({ default: m.SupportView }))
-);
-const ScheduleView = lazy(() =>
-  import('./modules/schedule/ScheduleView.tsx').then((m) => ({ default: m.ScheduleView }))
-);
-const StudyView = lazy(() =>
-  import('./modules/study/StudyView.tsx').then((m) => ({ default: m.StudyView }))
-);
-const RemindersView = lazy(() =>
-  import('./modules/reminders/RemindersView.tsx').then((m) => ({ default: m.RemindersView }))
-);
-const RecruitmentView = lazy(() =>
-  import('./modules/recruitment/RecruitmentView.tsx').then((m) => ({ default: m.RecruitmentView }))
+const ProfileHubView = lazy(() =>
+  import('./modules/profile/ProfileHubView.tsx').then((m) => ({ default: m.ProfileHubView }))
 );
 const AIWorkspaceView = lazy(() =>
   import('./modules/ai/AIWorkspaceView.tsx').then((m) => ({ default: m.AIWorkspaceView }))
 );
-const StudySanctuary3D = lazy(() =>
-  import('./scenes/StudySanctuary3D.tsx').then((m) => ({ default: m.StudySanctuary3D }))
-);
 const AdminView = lazy(() =>
   import('./modules/admin/AdminView.tsx').then((m) => ({ default: m.AdminView }))
 );
-const AnalyticsView = lazy(() =>
-  import('./modules/analytics/AnalyticsView.tsx').then((m) => ({ default: m.AnalyticsView }))
-);
-const AcademyView = lazy(() =>
-  import('./modules/academy/AcademyView.tsx').then((m) => ({ default: m.AcademyView }))
-);
-const LegalCenterView = lazy(() =>
-  import('./modules/legal/LegalCenterView.tsx').then((m) => ({ default: m.LegalCenterView }))
-);
-const StudyRoomsView = lazy(() =>
-  import('./modules/studyRooms/StudyRoomsView.tsx').then((m) => ({ default: m.StudyRoomsView }))
+const CalendarHubView = lazy(() =>
+  import('./modules/calendar/CalendarHubView.tsx').then((m) => ({ default: m.CalendarHubView }))
 );
 
 const PENDING_INVITE_KEY = 'mystudent_pending_invite';
@@ -98,6 +78,8 @@ function captureDeepLinkParams(): {
   roomCode: string | null;
   roomId: string | null;
   authMode: 'login' | 'register' | null;
+  initialRoute: AppRoute;
+  initialSubTab?: string;
 } {
   try {
     const url = new URL(window.location.href);
@@ -106,7 +88,10 @@ function captureDeepLinkParams(): {
       url.searchParams.get('ref') ||
       sessionStorage.getItem(PENDING_INVITE_KEY);
     let share = url.searchParams.get('share') || sessionStorage.getItem(PENDING_SHARE_KEY);
-    let roomCode = url.searchParams.get('roomCode') || url.searchParams.get('code') || sessionStorage.getItem(PENDING_ROOM_CODE_KEY);
+    let roomCode =
+      url.searchParams.get('roomCode') ||
+      url.searchParams.get('code') ||
+      sessionStorage.getItem(PENDING_ROOM_CODE_KEY);
     let roomId = url.searchParams.get('room') || sessionStorage.getItem(PENDING_ROOM_ID_KEY);
     const authParam = url.searchParams.get('auth');
     const authMode =
@@ -128,7 +113,7 @@ function captureDeepLinkParams(): {
     if (roomCode) sessionStorage.setItem(PENDING_ROOM_CODE_KEY, roomCode);
     if (roomId) sessionStorage.setItem(PENDING_ROOM_ID_KEY, roomId);
 
-    if (
+    const hasTokenDeepLink =
       url.searchParams.has('invite') ||
       url.searchParams.has('ref') ||
       url.searchParams.has('share') ||
@@ -138,14 +123,47 @@ function captureDeepLinkParams(): {
       url.searchParams.has('auth') ||
       url.pathname.startsWith('/invite/') ||
       url.pathname.startsWith('/share/') ||
-      url.pathname.startsWith('/study-rooms/')
-    ) {
-      window.history.replaceState({}, document.title, '/');
+      url.pathname.startsWith('/study-rooms/');
+
+    if (hasTokenDeepLink) {
+      window.history.replaceState(
+        {},
+        document.title,
+        roomCode || roomId ? '/estudio/study-rooms' : '/'
+      );
     }
 
-    return { invite, share, roomCode, roomId, authMode };
+    if (roomCode || roomId) {
+      return {
+        invite,
+        share,
+        roomCode,
+        roomId,
+        authMode,
+        initialRoute: 'study',
+        initialSubTab: 'study_rooms',
+      };
+    }
+
+    const parsed = parsePathnameToTarget(url.pathname, 'ADMIN');
+    return {
+      invite,
+      share,
+      roomCode,
+      roomId,
+      authMode,
+      initialRoute: parsed.route,
+      initialSubTab: parsed.subTab,
+    };
   } catch {
-    return { invite: null, share: null, roomCode: null, roomId: null, authMode: null };
+    return {
+      invite: null,
+      share: null,
+      roomCode: null,
+      roomId: null,
+      authMode: null,
+      initialRoute: 'dashboard',
+    };
   }
 }
 
@@ -177,14 +195,15 @@ function AppContent() {
   const [sharedModal, setSharedModal] = useState<ResolvedSharedPayload | null>(null);
   const [acceptingSharedInvite, setAcceptingSharedInvite] = useState(false);
 
-  const [route, setRoute] = useState<AppRoute>(() =>
-    initialDeepLink.roomCode || initialDeepLink.roomId ? 'study_rooms' : 'dashboard'
+  const [route, setRoute] = useState<AppRoute>(initialDeepLink.initialRoute);
+  const [activeSubTab, setActiveSubTab] = useState<string | undefined>(
+    initialDeepLink.initialSubTab
   );
-  const [academicSubTab, setAcademicSubTab] = useState<string | undefined>(undefined);
   const [aiLaunchState, setAiLaunchState] = useState<{
     tool?: AIToolTab;
     prompt?: string;
     subjectId?: string | null;
+    noteId?: string | null;
     key: number;
   } | null>(null);
   const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
@@ -192,6 +211,55 @@ function AppContent() {
     active: boolean;
     message: string;
   }>({ active: false, message: '' });
+
+  const navigateTo = useCallback(
+    (rawRoute: AnyAppRoute | string, rawSubTab?: string, opts?: { replace?: boolean }) => {
+      const target = normalizeRouteTarget(rawRoute, rawSubTab, profile?.role);
+      setRoute(target.route);
+      setActiveSubTab(target.subTab);
+
+      try {
+        const nextPath = buildPathForTarget(target.route, target.subTab);
+        if (window.location.pathname !== nextPath) {
+          if (opts?.replace) {
+            window.history.replaceState(target, document.title, nextPath);
+          } else {
+            window.history.pushState(target, document.title, nextPath);
+          }
+        }
+      } catch {
+        // ignore history API issues in restricted contexts
+      }
+    },
+    [profile?.role]
+  );
+
+  // Enforce RBAC and canonical URL on profile load / change
+  useEffect(() => {
+    if (!profile) return;
+    const verified = normalizeRouteTarget(route, activeSubTab, profile.role);
+    if (verified.route === 'admin' && verified.subTab === 'analytics') {
+      const isAdminOrSuper = profile.role === 'ADMIN' || profile.role === 'SUPERADMIN';
+      if (!isAdminOrSuper) {
+        navigateTo('admin', undefined, { replace: true });
+        return;
+      }
+    }
+    if (verified.route !== route || verified.subTab !== activeSubTab) {
+      navigateTo(verified.route, verified.subTab, { replace: true });
+    }
+  }, [profile, route, activeSubTab, navigateTo]);
+
+  // Browser Back / Forward navigation support
+  useEffect(() => {
+    const onPopState = () => {
+      const parsed = parsePathnameToTarget(window.location.pathname, profile?.role);
+      setRoute(parsed.route);
+      setActiveSubTab(parsed.subTab);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [profile?.role]);
 
   useEffect(() => {
     fetch('/api/config')
@@ -232,7 +300,7 @@ function AppContent() {
       inviteType?: string;
       targetName?: string | null;
       alreadyMember?: boolean;
-      routeHint?: AppRoute;
+      routeHint?: AnyAppRoute;
       message?: string;
     }>('/api/growth/invitations/accept', {
       method: 'POST',
@@ -248,7 +316,7 @@ function AppContent() {
           'success'
         );
         if (res.routeHint) {
-          setRoute(res.routeHint);
+          navigateTo(res.routeHint);
         }
       })
       .catch((err) => {
@@ -262,7 +330,7 @@ function AppContent() {
     return () => {
       active = false;
     };
-  }, [supabaseUser, profile?.onboardingCompleted, pendingInvite, showToast]);
+  }, [supabaseUser, profile?.onboardingCompleted, pendingInvite, showToast, navigateTo]);
 
   // Process pending shared content link once authenticated & onboarded
   useEffect(() => {
@@ -297,36 +365,39 @@ function AppContent() {
   useEffect(() => {
     const handleNavigate = (evt: Event) => {
       const custom = evt as CustomEvent<
-        | AppRoute
+        | AnyAppRoute
         | {
-            route: AppRoute;
+            route: AnyAppRoute;
             subTab?: string;
+            roomId?: string;
             aiTool?: AIToolTab;
             aiPrompt?: string;
             subjectId?: string | null;
+            aiNoteId?: string | null;
           }
       >;
       if (!custom.detail) return;
       if (typeof custom.detail === 'string') {
-        setRoute(custom.detail);
+        navigateTo(custom.detail);
         return;
       }
-      if (custom.detail.route === 'academic') {
-        setAcademicSubTab(custom.detail.subTab);
+      if (custom.detail.roomId) {
+        setPendingRoomId(custom.detail.roomId);
       }
       if (custom.detail.route === 'ai') {
         setAiLaunchState({
           tool: custom.detail.aiTool,
           prompt: custom.detail.aiPrompt,
           subjectId: custom.detail.subjectId ?? null,
+          noteId: custom.detail.aiNoteId ?? null,
           key: Date.now(),
         });
       }
-      setRoute(custom.detail.route);
+      navigateTo(custom.detail.route, custom.detail.subTab);
     };
     window.addEventListener('mystudent:navigate', handleNavigate as EventListener);
     return () => window.removeEventListener('mystudent:navigate', handleNavigate as EventListener);
-  }, []);
+  }, [navigateTo]);
 
   if (loading) {
     return (
@@ -421,17 +492,10 @@ function AppContent() {
     return <OnboardingView />;
   }
 
-  const handleNavigate = (nextRoute: AppRoute, subTab?: string) => {
-    if (nextRoute === 'academic') {
-      setAcademicSubTab(subTab);
-    }
-    setRoute(nextRoute);
-  };
-
   const handleAcceptInviteFromShared = async (token: string) => {
     setAcceptingSharedInvite(true);
     try {
-      const res = await apiFetch<{ message?: string; routeHint?: AppRoute }>(
+      const res = await apiFetch<{ message?: string; routeHint?: AnyAppRoute }>(
         '/api/growth/invitations/accept',
         {
           method: 'POST',
@@ -440,7 +504,7 @@ function AppContent() {
       );
       showToast(res.message || 'Invitación aceptada.', 'success');
       setSharedModal(null);
-      if (res.routeHint) setRoute(res.routeHint);
+      if (res.routeHint) navigateTo(res.routeHint);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'No se pudo aceptar la invitación.', 'error');
     } finally {
@@ -455,8 +519,8 @@ function AppContent() {
     <>
       <AppShell
         currentRoute={route}
-        activeAcademicSubTab={academicSubTab}
-        onNavigate={handleNavigate}
+        activeSubTab={activeSubTab}
+        onNavigate={navigateTo}
       >
         {maintenanceInfo.active && (
           <div className="mb-6 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 px-4 py-3 flex items-center gap-3 text-xs text-amber-900 dark:text-amber-200">
@@ -464,38 +528,12 @@ function AppContent() {
             <span>{maintenanceInfo.message}</span>
           </div>
         )}
-        {route === 'dashboard' && <DashboardView onNavigate={handleNavigate} />}
+        {route === 'dashboard' && <DashboardView onNavigate={navigateTo} />}
         <Suspense fallback={<LoadingState rows={4} variant="workspace" label="Cargando módulo..." />}>
-          {route === 'academic' && (
-            <AcademicView key={academicSubTab || 'default'} initialTab={academicSubTab} />
-          )}
-          {route === 'schedule' && <ScheduleView />}
-          {route === 'study' && <StudyView />}
-          {route === 'reminders' && <RemindersView />}
-          {route === 'classes' && <ClassesView />}
-          {route === 'social' && (
-            <SocialView
-              onOpenConversation={(convId) => {
-                setActiveConversationId(convId);
-                setRoute('messages');
-              }}
-            />
-          )}
-          {route === 'messages' && <MessagesView initialConversationId={activeConversationId} />}
-          {route === 'gamification' && <GamificationView />}
-          {route === 'recruitment' && <RecruitmentView />}
-          {route === 'support' && <SupportView />}
-          {route === 'ai' && (
-            <AIWorkspaceView
-              key={aiLaunchState?.key || 'ai-default'}
-              initialTool={aiLaunchState?.tool}
-              initialPrompt={aiLaunchState?.prompt}
-              initialSubjectId={aiLaunchState?.subjectId}
-            />
-          )}
-          {route === 'sanctuary3d' && <StudySanctuary3D />}
-          {route === 'study_rooms' && (
-            <StudyRoomsView
+          {route === 'study' && (
+            <StudyHubView
+              activeSubTab={activeSubTab}
+              onSubTabChange={(sub) => navigateTo('study', sub)}
               initialRoomId={pendingRoomId}
               initialJoinCode={pendingRoomCode}
               onConsumedDeepLink={() => {
@@ -510,10 +548,50 @@ function AppContent() {
               }}
             />
           )}
-          {route === 'academy' && <AcademyView />}
-          {route === 'legal' && <LegalCenterView />}
-          {route === 'analytics' && canViewAnalytics && <AnalyticsView />}
-          {route === 'admin' && canViewAdmin && <AdminView />}
+
+          {route === 'ai' && (
+            <AIWorkspaceView
+              key={aiLaunchState?.key || 'ai-default'}
+              initialTool={aiLaunchState?.tool}
+              initialPrompt={aiLaunchState?.prompt}
+              initialSubjectId={aiLaunchState?.subjectId}
+              initialNoteId={aiLaunchState?.noteId}
+            />
+          )}
+
+          {route === 'community' && (
+            <CommunityHubView
+              activeSubTab={activeSubTab}
+              initialConversationId={activeConversationId}
+              onSubTabChange={(sub) => navigateTo('community', sub)}
+              onOpenConversation={(convId) => {
+                setActiveConversationId(convId);
+                navigateTo('community', 'messages');
+              }}
+            />
+          )}
+
+          {route === 'calendar' && (
+            <CalendarHubView
+              activeSubTab={activeSubTab}
+              onSubTabChange={(sub) => navigateTo('calendar', sub)}
+            />
+          )}
+
+          {route === 'profile' && (
+            <ProfileHubView
+              activeSubTab={activeSubTab}
+              onSubTabChange={(sub) => navigateTo('profile', sub)}
+            />
+          )}
+
+          {route === 'admin' && canViewAdmin && (
+            <AdminView
+              initialTab={
+                activeSubTab === 'analytics' && canViewAnalytics ? 'analytics' : 'overview'
+              }
+            />
+          )}
         </Suspense>
       </AppShell>
 
@@ -600,7 +678,7 @@ function AppContent() {
                   type="button"
                   onClick={() => {
                     setSharedModal(null);
-                    setRoute('social');
+                    navigateTo('community', 'social');
                   }}
                   className="mt-2 inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700"
                 >
@@ -617,14 +695,16 @@ function AppContent() {
                 )}
                 <p className="text-xs text-slate-500 tabular-nums">
                   Miembros actuales: {Number(sharedModal.resource.memberCount || 0)} ·{' '}
-                  {sharedModal.resource.isMember ? 'Ya eres miembro' : 'Requiere código de invitación para unirse'}
+                  {sharedModal.resource.isMember
+                    ? 'Ya eres miembro'
+                    : 'Requiere código de invitación para unirse'}
                 </p>
                 <button
                   type="button"
                   onClick={() => {
-                    const next = sharedModal.resourceType === 'CLASS' ? 'classes' : 'social';
+                    const nextSub = sharedModal.resourceType === 'CLASS' ? 'classes' : 'social';
                     setSharedModal(null);
-                    setRoute(next);
+                    navigateTo('community', nextSub);
                   }}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700"
                 >
@@ -658,6 +738,9 @@ function AppContent() {
           </div>
         </div>
       )}
+
+      <FloatingVoiceWidget />
+      <GlobalAudioPlayer />
     </>
   );
 }
@@ -682,20 +765,26 @@ export default function App() {
       }
     };
     window.addEventListener('mystudent:cookie-consent-updated', handler as EventListener);
-    return () => window.removeEventListener('mystudent:cookie-consent-updated', handler as EventListener);
+    return () =>
+      window.removeEventListener('mystudent:cookie-consent-updated', handler as EventListener);
   }, []);
 
   return (
     <ToastProvider>
       <AuthProvider>
-        <AppContent />
-        <CookieConsentBanner />
-        {hasAnalyticsConsent && (
-          <>
-            <Analytics />
-            <SpeedInsights />
-          </>
-        )}
+        <VoiceCallProvider>
+          <GlobalAudioProvider>
+            <AppContent />
+            <OfflineIndicator />
+            <CookieConsentBanner />
+            {hasAnalyticsConsent && (
+              <>
+                <Analytics />
+                <SpeedInsights />
+              </>
+            )}
+          </GlobalAudioProvider>
+        </VoiceCallProvider>
       </AuthProvider>
     </ToastProvider>
   );

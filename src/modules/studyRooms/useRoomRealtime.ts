@@ -32,6 +32,7 @@ export interface VoicePeerInfo {
 
 export interface RoomRealtimeEvent {
   type: string;
+  eventId?: string;
   payload?: Record<string, unknown>;
 }
 
@@ -39,9 +40,15 @@ interface UseRoomRealtimeOptions {
   roomId: string;
   currentUserId: string;
   onEvent: (evt: RoomRealtimeEvent) => void;
+  onReconnected?: () => void;
 }
 
-export function useRoomRealtime({ roomId, currentUserId, onEvent }: UseRoomRealtimeOptions) {
+export function useRoomRealtime({
+  roomId,
+  currentUserId,
+  onEvent,
+  onReconnected,
+}: UseRoomRealtimeOptions) {
   const [status, setStatus] = useState<RoomRealtimeStatus>('RECONNECTING');
   const [onlineUserIds, setOnlineUserIds] = useState<string[]>([]);
   const [voicePeers, setVoicePeers] = useState<VoicePeerInfo[]>([]);
@@ -52,6 +59,10 @@ export function useRoomRealtime({ roomId, currentUserId, onEvent }: UseRoomRealt
   const wsRef = useRef<WebSocket | null>(null);
   const onEventRef = useRef(onEvent);
   onEventRef.current = onEvent;
+  const onReconnectedRef = useRef(onReconnected);
+  onReconnectedRef.current = onReconnected;
+  const joinedOnceRef = useRef(false);
+  const seenEventIdsRef = useRef<Set<string>>(new Set());
 
   const lastCursorSentRef = useRef(0);
   const lastStrokeSentRef = useRef(0);
@@ -60,17 +71,60 @@ export function useRoomRealtime({ roomId, currentUserId, onEvent }: UseRoomRealt
   const handleIncomingEvent = useCallback(
     (rawEvt: RoomRealtimeEvent) => {
       if (!rawEvt || !rawEvt.type) return;
+      if (rawEvt.eventId) {
+        if (seenEventIdsRef.current.has(rawEvt.eventId)) return;
+        seenEventIdsRef.current.add(rawEvt.eventId);
+        if (seenEventIdsRef.current.size > 300) {
+          const oldest = seenEventIdsRef.current.values().next().value;
+          if (oldest) seenEventIdsRef.current.delete(oldest);
+        }
+      }
       const p = (rawEvt.payload || {}) as Record<string, unknown>;
       if (p.roomId && String(p.roomId) !== roomId) return;
+      if (p.targetUserId && currentUserId && String(p.targetUserId) !== currentUserId) return;
 
       switch (rawEvt.type) {
-        case 'room:joined':
+        case 'room:joined': {
+          if (Array.isArray(p.onlineUserIds)) {
+            setOnlineUserIds(p.onlineUserIds.map(String));
+          }
+          if (Array.isArray(p.voicePeers)) {
+            setVoicePeers(p.voicePeers as VoicePeerInfo[]);
+          }
+          if (joinedOnceRef.current) {
+            onReconnectedRef.current?.();
+          } else {
+            joinedOnceRef.current = true;
+          }
+          break;
+        }
         case 'room:presence': {
           if (Array.isArray(p.onlineUserIds)) {
             setOnlineUserIds(p.onlineUserIds.map(String));
           }
           if (Array.isArray(p.voicePeers)) {
             setVoicePeers(p.voicePeers as VoicePeerInfo[]);
+          }
+          break;
+        }
+        case 'room:wb:update':
+        case 'room:wb:cleared': {
+          const authorId = String(p.updatedBy || '');
+          if (rawEvt.type === 'room:wb:cleared') {
+            setEphemeralStrokes({});
+          } else if (authorId) {
+            setEphemeralStrokes((prev) => {
+              let changed = false;
+              const next: Record<string, EphemeralStrokeState> = {};
+              for (const [k, v] of Object.entries(prev)) {
+                if (v.userId === authorId) {
+                  changed = true;
+                } else {
+                  next[k] = v;
+                }
+              }
+              return changed ? next : prev;
+            });
           }
           break;
         }
@@ -91,26 +145,31 @@ export function useRoomRealtime({ roomId, currentUserId, onEvent }: UseRoomRealt
           break;
         }
         case 'room:wb_stroke': {
+          const nested =
+            p.stroke && typeof p.stroke === 'object' ? (p.stroke as Record<string, unknown>) : p;
           const uid = String(p.userId || '');
-          const strokeId = String(p.strokeId || '');
+          const strokeId = String(nested.strokeId || '');
           if (!uid || !strokeId || uid === currentUserId) break;
-          const isEnd = Boolean(p.ended);
+          const isEnd = Boolean(nested.ended);
           if (isEnd) {
             setEphemeralStrokes((prev) => {
+              if (!prev[strokeId]) return prev;
               const next = { ...prev };
               delete next[strokeId];
               return next;
             });
           } else {
-            const pts = Array.isArray(p.points) ? (p.points as Array<{ x: number; y: number }>) : [];
+            const pts = Array.isArray(nested.points)
+              ? (nested.points as Array<{ x: number; y: number }>)
+              : [];
             setEphemeralStrokes((prev) => ({
               ...prev,
               [strokeId]: {
                 strokeId,
                 userId: uid,
                 displayName: String(p.displayName || 'Estudiante'),
-                color: String(p.color || '#2563eb'),
-                strokeWidth: Number(p.strokeWidth || 3),
+                color: String(nested.color || '#2563eb'),
+                strokeWidth: Number(nested.strokeWidth || 3),
                 points: pts,
                 updatedAt: Date.now(),
               },
@@ -188,9 +247,17 @@ export function useRoomRealtime({ roomId, currentUserId, onEvent }: UseRoomRealt
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let attempt = 0;
     let sbChannel: { unsubscribe: () => void } | null = null;
+    joinedOnceRef.current = false;
 
     const connectWs = async () => {
       if (!active) return;
+      if (
+        wsRef.current &&
+        (wsRef.current.readyState === WebSocket.OPEN ||
+          wsRef.current.readyState === WebSocket.CONNECTING)
+      ) {
+        return;
+      }
       const token = await getAuthToken();
       if (!active || !token) {
         setStatus('DISCONNECTED');
@@ -240,6 +307,21 @@ export function useRoomRealtime({ roomId, currentUserId, onEvent }: UseRoomRealt
 
     void connectWs();
 
+    const handleResume = () => {
+      if (!active) return;
+      if (document.visibilityState === 'hidden') return;
+      if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        void connectWs();
+      }
+    };
+
+    window.addEventListener('online', handleResume);
+    document.addEventListener('visibilitychange', handleResume);
+
     // Multi-instance fallback via Supabase Broadcast
     void getSupabaseBrowserClient().then((sb) => {
       if (!active || !sb) return;
@@ -254,6 +336,8 @@ export function useRoomRealtime({ roomId, currentUserId, onEvent }: UseRoomRealt
 
     return () => {
       active = false;
+      window.removeEventListener('online', handleResume);
+      document.removeEventListener('visibilitychange', handleResume);
       if (reconnectTimer) clearTimeout(reconnectTimer);
       for (const t of typingTimersRef.current.values()) clearTimeout(t);
       typingTimersRef.current.clear();

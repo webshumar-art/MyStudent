@@ -52,11 +52,17 @@ interface StudyGroupSummary {
   memberCount: number;
 }
 
-export function SocialView({ onOpenConversation }: { onOpenConversation: (convId: string) => void }) {
+export function SocialView({
+  onOpenConversation,
+  mode = 'all',
+  embedded = false,
+}: {
+  onOpenConversation: (convId: string) => void;
+  mode?: 'activity' | 'network' | 'all';
+  embedded?: boolean;
+}) {
   const { showToast } = useToast();
 
-  const [tab, setTab] = useState<'feed' | 'polls' | 'events' | 'friends' | 'groups' | 'invites'>('feed');
-  const [groupSubTab, setGroupSubTab] = useState<'info' | 'polls' | 'events'>('info');
   const [shareGroupModal, setShareGroupModal] = useState<StudyGroupSummary | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -282,7 +288,6 @@ export function SocialView({ onOpenConversation }: { onOpenConversation: (convId
     try {
       const res = await apiFetch<typeof selectedGroup>(`/api/social/groups/${id}`);
       setSelectedGroup(res);
-      setGroupSubTab('info');
     } catch {
       showToast('No se pudo cargar el grupo.', 'error');
     }
@@ -321,410 +326,394 @@ export function SocialView({ onOpenConversation }: { onOpenConversation: (convId
   const friendIdSet = new Set(friends.map((f) => f.user?.id).filter(Boolean));
   const pendingOutSet = new Set(outgoing.map((o) => o.user?.id).filter(Boolean));
 
+  const showActivity = mode === 'activity' || mode === 'all';
+  const showNetwork = mode === 'network' || mode === 'all';
+
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
+    <div className="space-y-8">
+      {!embedded && (
         <div>
           <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
             Comunidad estudiantil
           </h1>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Conecta con otros estudiantes, gestiona tus amistades y colabora en grupos de estudio.
+            Conecta con otros estudiantes, participa en encuestas y eventos o colabora en grupos de estudio.
           </p>
         </div>
-        <div className="flex items-center gap-1 overflow-x-auto p-1 rounded-xl bg-slate-100 dark:bg-slate-800">
-          {(
-            [
-              ['feed', 'Muro'],
-              ['polls', 'Encuestas'],
-              ['events', 'Eventos'],
-              ['friends', 'Amigos'],
-              ['groups', 'Grupos'],
-              ['invites', 'Invitaciones'],
-            ] as const
-          ).map(([k, label]) => (
-            <button
-              key={k}
-              type="button"
-              onClick={() => setTab(k)}
-              className={`px-3.5 py-2 text-xs font-medium rounded-lg whitespace-nowrap ${
-                tab === k
-                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
-                  : 'text-slate-600 dark:text-slate-400'
-              }`}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {tab === 'feed' && (
-        <CommunityFeedTab onReport={(target) => setReportTarget(target)} />
       )}
 
-      {tab === 'polls' && <PollsSection />}
-
-      {tab === 'events' && <EventsSection />}
-
-      {tab === 'invites' && <InvitationsTab />}
-
-      {tab === 'friends' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          {/* Left 7 cols: Search directory */}
-          <div className="lg:col-span-7 space-y-4">
-            <div className="relative">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => runSearch(e.target.value)}
-                placeholder="Buscar estudiantes por nombre, @usuario o curso..."
-                className="w-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 pl-10 pr-4 py-2.5 text-sm"
-              />
-            </div>
-
-            {searchResults.length === 0 ? (
-              <EmptyState
-                icon={<Users className="w-5 h-5" />}
-                title="No hay otros estudiantes registrados aún"
-                description="Cuando más estudiantes se registren en MyStudent aparecerán aquí para conectar."
-              />
-            ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {searchResults.map((u) => {
-                  const isFriend = friendIdSet.has(u.id);
-                  const isPending = pendingOutSet.has(u.id);
-                  return (
-                    <div
-                      key={u.id}
-                      className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 flex flex-col justify-between gap-3"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => openPublicProfile(u.id)}
-                        className="flex items-center gap-3 text-left"
-                      >
-                        <Avatar name={u.displayName} src={u.avatarUrl} size="lg" />
-                        <div className="min-w-0">
-                          <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                            {u.displayName}
-                          </p>
-                          <p className="text-xs text-slate-500 truncate">@{u.username}</p>
-                          <p className="text-xs text-slate-400 truncate">
-                            {u.educationLevel} · {u.course} · Nv. {u.level}
-                          </p>
-                        </div>
-                      </button>
-                      <div className="flex items-center gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
-                        {isFriend ? (
-                          <button
-                            type="button"
-                            onClick={() => startDirectChat(u.id)}
-                            className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-slate-900 dark:bg-slate-100 px-3 py-1.5 text-xs font-medium text-white dark:text-slate-900"
-                          >
-                            <MessageSquare className="w-3.5 h-3.5" />
-                            <span>Mensaje</span>
-                          </button>
-                        ) : isPending ? (
-                          <span className="flex-1 text-center text-xs text-slate-400 py-1.5">
-                            Solicitud enviada
-                          </span>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => sendFriendRequest(u.id)}
-                            className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
-                          >
-                            <UserPlus className="w-3.5 h-3.5" />
-                            <span>Añadir amigo</span>
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => openPublicProfile(u.id)}
-                          className="rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300"
-                        >
-                          Ver perfil
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+      {showActivity && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          <div className="lg:col-span-7 min-w-0">
+            <CommunityFeedTab onReport={(target) => setReportTarget(target)} />
           </div>
-
-          {/* Right 5 cols: Requests & Friends list */}
-          <div className="lg:col-span-5 space-y-5">
-            {incoming.length > 0 && (
-              <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3">
-                <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-                  Solicitudes recibidas ({incoming.length})
-                </h2>
-                <div className="space-y-2.5">
-                  {incoming.map(
-                    (req) =>
-                      req.user && (
-                        <div key={req.friendshipId} className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            <Avatar name={req.user.displayName} src={req.user.avatarUrl} size="md" />
-                            <div className="min-w-0">
-                              <p className="text-sm font-medium truncate">{req.user.displayName}</p>
-                              <p className="text-xs text-slate-400 truncate">@{req.user.username}</p>
-                            </div>
-                          </div>
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => respondRequest(req.friendshipId, 'ACCEPT')}
-                              className="rounded-lg bg-emerald-600 p-1.5 text-white hover:bg-emerald-700"
-                              title="Aceptar"
-                            >
-                              <Check className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => respondRequest(req.friendshipId, 'REJECT')}
-                              className="rounded-lg border border-slate-200 dark:border-slate-700 p-1.5 text-slate-500 hover:text-red-600"
-                              title="Rechazar"
-                            >
-                              <X className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        </div>
-                      )
-                  )}
-                </div>
-              </section>
-            )}
-
-            <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3">
-              <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-                Mis amigos ({friends.length})
-              </h2>
-              {friends.length === 0 ? (
-                <p className="text-xs text-slate-500 py-4">
-                  Todavía no tienes amigos añadidos. Envía solicitudes desde el directorio.
-                </p>
-              ) : (
-                <div className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {friends.map(
-                    (f) =>
-                      f.user && (
-                        <div key={f.friendshipId} className="py-2.5 flex items-center justify-between gap-2">
-                          <button
-                            type="button"
-                            onClick={() => openPublicProfile(f.user!.id)}
-                            className="flex items-center gap-2.5 min-w-0 text-left"
-                          >
-                            <Avatar name={f.user.displayName} src={f.user.avatarUrl} size="md" />
-                            <div className="min-w-0">
-                              <p className="text-sm font-medium truncate">{f.user.displayName}</p>
-                              <p className="text-xs text-slate-400 truncate">
-                                @{f.user.username} · Nv. {f.user.level}
-                              </p>
-                            </div>
-                          </button>
-                          <div className="flex items-center gap-1 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => startDirectChat(f.user!.id)}
-                              className="rounded-lg p-1.5 text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-950/30"
-                              title="Enviar mensaje"
-                            >
-                              <MessageSquare className="w-4 h-4" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => removeFriendship(f.friendshipId)}
-                              className="rounded-lg p-1.5 text-slate-400 hover:text-red-600"
-                              title="Eliminar amigo"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          </div>
-                        </div>
-                      )
-                  )}
-                </div>
-              )}
-
-              {outgoing.length > 0 && (
-                <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2">
-                  <p className="text-xs font-medium text-slate-400">Solicitudes enviadas</p>
-                  {outgoing.map(
-                    (o) =>
-                      o.user && (
-                        <div key={o.friendshipId} className="flex items-center justify-between text-xs">
-                          <span className="text-slate-600 dark:text-slate-300">
-                            {o.user.displayName} (@{o.user.username})
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => removeFriendship(o.friendshipId)}
-                            className="text-slate-400 hover:text-red-600"
-                          >
-                            Cancelar
-                          </button>
-                        </div>
-                      )
-                  )}
-                </div>
-              )}
+          <div className="lg:col-span-5 space-y-6 min-w-0">
+            <section className="glass-panel rounded-3xl p-5">
+              <PollsSection />
+            </section>
+            <section className="glass-panel rounded-3xl p-5">
+              <EventsSection />
             </section>
           </div>
         </div>
       )}
 
-      {tab === 'groups' && (
-        <div className="space-y-4">
-          <div className="flex justify-end gap-2.5">
-            <button
-              type="button"
-              onClick={() => setJoinGroupOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-xs font-medium"
-            >
-              <KeyRound className="w-3.5 h-3.5" />
-              <span>Unirse con código</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setCreateGroupOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Crear grupo de estudio</span>
-            </button>
-          </div>
-
-          {groups.length === 0 ? (
-            <EmptyState
-              icon={<UserCheck className="w-5 h-5" />}
-              title="No perteneces a ningún grupo de estudio"
-              description="Crea un grupo independiente de tus clases para chatear y preparar proyectos o exámenes en equipo."
-              actionLabel="Crear grupo de estudio"
-              onAction={() => setCreateGroupOpen(true)}
-            />
-          ) : (
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-              <div className="lg:col-span-5 space-y-3">
-                {groups.map((g) => (
-                  <button
-                    key={g.id}
-                    type="button"
-                    onClick={() => loadGroupDetail(g.id)}
-                    className={`w-full text-left rounded-2xl border p-4 flex items-center gap-3 transition-colors ${
-                      selectedGroup?.group.id === g.id
-                        ? 'border-blue-600 bg-blue-50/40 dark:bg-blue-950/20'
-                        : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'
-                    }`}
-                  >
-                    <Avatar name={g.name} src={g.imageUrl} size="lg" />
-                    <div className="min-w-0 flex-1">
-                      <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                        {g.name}
-                      </p>
-                      <p className="text-xs text-slate-500 truncate">
-                        {g.memberCount} miembros · {g.myRole === 'OWNER' ? 'Propietario' : 'Miembro'}
-                      </p>
-                    </div>
-                  </button>
-                ))}
+      {showNetwork && (
+        <div className="space-y-8">
+          {/* 1. Amigos y directorio de estudiantes */}
+          <section className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-base sm:text-lg font-bold text-slate-900 dark:text-white">
+                  Amigos y directorio de estudiantes
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Encuentra compañeros de tu centro o curso y gestiona tus solicitudes.
+                </p>
               </div>
+              <span className="text-xs font-medium text-slate-500 dark:text-slate-400 tabular-nums">
+                {friends.length} amigos{incoming.length > 0 ? ` · ${incoming.length} solicitudes` : ''}
+              </span>
+            </div>
 
-              <div className="lg:col-span-7">
-                {!selectedGroup ? (
-                  <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 p-10 text-center text-sm text-slate-500">
-                    Selecciona un grupo para abrir su chat o gestionar invitaciones.
-                  </div>
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+              <div className="lg:col-span-7 space-y-4">
+                <div className="relative">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => runSearch(e.target.value)}
+                    placeholder="Buscar estudiantes por nombre, @usuario o curso..."
+                    className="glass-control w-full rounded-2xl pl-10 pr-4 py-2.5 text-sm"
+                  />
+                </div>
+
+                {searchResults.length === 0 ? (
+                  <EmptyState
+                    icon={<Users className="w-5 h-5" />}
+                    title="No hay otros estudiantes registrados aún"
+                    description="Cuando más estudiantes se registren en MyStudent aparecerán aquí para conectar."
+                  />
                 ) : (
-                  <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5">
-                    <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 dark:border-slate-800 pb-4">
-                      <div className="flex items-center gap-3">
-                        <Avatar
-                          name={selectedGroup.group.name}
-                          src={selectedGroup.group.imageUrl}
-                          size="lg"
-                        />
-                        <div>
-                          <h3 className="text-lg font-bold text-slate-900 dark:text-white">
-                            {selectedGroup.group.name}
-                          </h3>
-                          <p className="text-xs text-slate-500">
-                            {selectedGroup.group.description || 'Grupo de estudio'}
-                          </p>
-                        </div>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setShareGroupModal(selectedGroup.group)}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                    {searchResults.map((u) => {
+                      const isFriend = friendIdSet.has(u.id);
+                      const isPending = pendingOutSet.has(u.id);
+                      return (
+                        <div
+                          key={u.id}
+                          className="glass-panel liquid-card-interactive rounded-2xl p-4 flex flex-col justify-between gap-3"
                         >
-                          <Share2 className="w-3.5 h-3.5" />
-                          <span>Compartir enlace</span>
-                        </button>
-                        {selectedGroup.group.conversationId && (
                           <button
                             type="button"
-                            onClick={() => onOpenConversation(selectedGroup.group.conversationId!)}
-                            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700"
+                            onClick={() => openPublicProfile(u.id)}
+                            className="flex items-center gap-3 text-left"
                           >
-                            <MessageSquare className="w-3.5 h-3.5" />
-                            <span>Abrir chat grupal</span>
+                            <Avatar name={u.displayName} src={u.avatarUrl} size="lg" />
+                            <div className="min-w-0">
+                              <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                                {u.displayName}
+                              </p>
+                              <p className="text-xs text-slate-500 truncate">@{u.username}</p>
+                              <p className="text-xs text-slate-400 truncate tabular-nums">
+                                {u.educationLevel} · {u.course} · Nv. {u.level}
+                              </p>
+                            </div>
                           </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() =>
-                            leaveOrDeleteGroup(
-                              selectedGroup.group,
-                              selectedGroup.myRole === 'OWNER'
-                            )
-                          }
-                          className="rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs font-medium text-red-600"
-                        >
-                          {selectedGroup.myRole === 'OWNER' ? 'Eliminar grupo' : 'Salir'}
-                        </button>
+                          <div className="flex items-center gap-2 pt-2.5 border-t border-slate-200/60 dark:border-slate-800/70">
+                            {isFriend ? (
+                              <button
+                                type="button"
+                                onClick={() => startDirectChat(u.id)}
+                                className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 dark:bg-slate-100 px-3 py-2 text-xs font-semibold text-white dark:text-slate-900 whitespace-nowrap"
+                              >
+                                <MessageSquare className="w-3.5 h-3.5" />
+                                <span>Mensaje</span>
+                              </button>
+                            ) : isPending ? (
+                              <span className="flex-1 text-center text-xs text-slate-400 py-1.5">
+                                Solicitud enviada
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => sendFriendRequest(u.id)}
+                                className="liquid-btn-primary flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold text-white whitespace-nowrap"
+                              >
+                                <UserPlus className="w-3.5 h-3.5" />
+                                <span>Añadir amigo</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => openPublicProfile(u.id)}
+                              className="glass-control rounded-xl px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-800 whitespace-nowrap"
+                            >
+                              Ver perfil
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="lg:col-span-5 space-y-5">
+                {incoming.length > 0 && (
+                  <section className="glass-panel rounded-3xl p-5 space-y-3">
+                    <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                      Solicitudes recibidas ({incoming.length})
+                    </h3>
+                    <div className="space-y-2.5">
+                      {incoming.map(
+                        (req) =>
+                          req.user && (
+                            <div key={req.friendshipId} className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <Avatar name={req.user.displayName} src={req.user.avatarUrl} size="md" />
+                                <div className="min-w-0">
+                                  <p className="text-sm font-medium truncate">{req.user.displayName}</p>
+                                  <p className="text-xs text-slate-400 truncate">@{req.user.username}</p>
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => respondRequest(req.friendshipId, 'ACCEPT')}
+                                  className="rounded-xl bg-emerald-600 p-2 text-white hover:bg-emerald-700"
+                                  title="Aceptar"
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => respondRequest(req.friendshipId, 'REJECT')}
+                                  className="glass-control rounded-xl p-2 text-slate-500 hover:text-red-600"
+                                  title="Rechazar"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          )
+                      )}
+                    </div>
+                  </section>
+                )}
+
+                <section className="glass-panel rounded-3xl p-5 space-y-3">
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                    Mis amigos ({friends.length})
+                  </h3>
+                  {friends.length === 0 ? (
+                    <p className="text-xs text-slate-500 py-4">
+                      Todavía no tienes amigos añadidos. Envía solicitudes desde el directorio.
+                    </p>
+                  ) : (
+                    <div className="divide-y divide-slate-200/60 dark:divide-slate-800/70">
+                      {friends.map(
+                        (f) =>
+                          f.user && (
+                            <div key={f.friendshipId} className="py-2.5 flex items-center justify-between gap-2">
+                              <button
+                                type="button"
+                                onClick={() => openPublicProfile(f.user!.id)}
+                                className="flex items-center gap-2.5 min-w-0 text-left"
+                              >
+                                <Avatar name={f.user.displayName} src={f.user.avatarUrl} size="md" />
+                                <div className="min-w-0">
+                                  <p className="text-sm font-medium truncate">{f.user.displayName}</p>
+                                  <p className="text-xs text-slate-400 truncate tabular-nums">
+                                    @{f.user.username} · Nv. {f.user.level}
+                                  </p>
+                                </div>
+                              </button>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => startDirectChat(f.user!.id)}
+                                  className="rounded-xl p-2 text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-950/30"
+                                  title="Enviar mensaje"
+                                >
+                                  <MessageSquare className="w-4 h-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => removeFriendship(f.friendshipId)}
+                                  className="rounded-xl p-2 text-slate-400 hover:text-red-600"
+                                  title="Eliminar amigo"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </div>
+                            </div>
+                          )
+                      )}
+                    </div>
+                  )}
+
+                  {outgoing.length > 0 && (
+                    <div className="pt-3 border-t border-slate-200/60 dark:border-slate-800/70 space-y-2">
+                      <p className="text-xs font-medium text-slate-400">Solicitudes enviadas</p>
+                      {outgoing.map(
+                        (o) =>
+                          o.user && (
+                            <div key={o.friendshipId} className="flex items-center justify-between text-xs">
+                              <span className="text-slate-600 dark:text-slate-300">
+                                {o.user.displayName} (@{o.user.username})
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => removeFriendship(o.friendshipId)}
+                                className="text-slate-400 hover:text-red-600"
+                              >
+                                Cancelar
+                              </button>
+                            </div>
+                          )
+                      )}
+                    </div>
+                  )}
+                </section>
+              </div>
+            </div>
+          </section>
+
+          {/* 2. Grupos de estudio */}
+          <section className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-base sm:text-lg font-bold text-slate-900 dark:text-white">
+                  Grupos de estudio
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Organiza equipos por tema o proyecto con chat, encuestas y eventos propios.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setJoinGroupOpen(true)}
+                  className="glass-control inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 min-h-[40px] text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-800 whitespace-nowrap"
+                >
+                  <KeyRound className="w-3.5 h-3.5" />
+                  <span>Unirse con código</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCreateGroupOpen(true)}
+                  className="liquid-btn-primary inline-flex items-center gap-1.5 rounded-xl px-4 py-2 min-h-[40px] text-xs font-semibold text-white whitespace-nowrap"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Crear grupo de estudio</span>
+                </button>
+              </div>
+            </div>
+
+            {groups.length === 0 ? (
+              <EmptyState
+                icon={<UserCheck className="w-5 h-5" />}
+                title="No perteneces a ningún grupo de estudio"
+                description="Crea un grupo independiente de tus clases para chatear y preparar proyectos o exámenes en equipo."
+                actionLabel="Crear grupo de estudio"
+                onAction={() => setCreateGroupOpen(true)}
+              />
+            ) : (
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                <div className="lg:col-span-4 space-y-3">
+                  {groups.map((g) => (
+                    <button
+                      key={g.id}
+                      type="button"
+                      onClick={() => loadGroupDetail(g.id)}
+                      className={`glass-panel liquid-card-interactive w-full text-left rounded-2xl p-4 flex items-center gap-3 transition-all ${
+                        selectedGroup?.group.id === g.id
+                          ? 'ring-2 ring-blue-500/70 bg-blue-50/50 dark:bg-blue-950/30'
+                          : ''
+                      }`}
+                    >
+                      <Avatar name={g.name} src={g.imageUrl} size="lg" />
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                          {g.name}
+                        </p>
+                        <p className="text-xs text-slate-500 truncate tabular-nums">
+                          {g.memberCount} miembros · {g.myRole === 'OWNER' ? 'Propietario' : 'Miembro'}
+                        </p>
                       </div>
-                    </div>
+                    </button>
+                  ))}
+                </div>
 
-                    {/* Group sub-tabs */}
-                    <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800 w-fit">
-                      {(
-                        [
-                          ['info', 'Miembros'],
-                          ['polls', 'Encuestas del grupo'],
-                          ['events', 'Eventos del grupo'],
-                        ] as const
-                      ).map(([k, lbl]) => (
-                        <button
-                          key={k}
-                          type="button"
-                          onClick={() => setGroupSubTab(k)}
-                          className={`px-3 py-1.5 text-xs font-medium rounded-lg ${
-                            groupSubTab === k
-                              ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
-                              : 'text-slate-600 dark:text-slate-400'
-                          }`}
-                        >
-                          {lbl}
-                        </button>
-                      ))}
+                <div className="lg:col-span-8">
+                  {!selectedGroup ? (
+                    <div className="glass-panel rounded-3xl border border-dashed border-slate-300/70 dark:border-slate-700/70 p-10 text-center text-sm text-slate-500 dark:text-slate-400">
+                      Selecciona un grupo de estudio para ver sus miembros, invitaciones, encuestas y eventos en un mismo panel.
                     </div>
-
-                    {groupSubTab === 'info' && (
-                      <>
-                        {selectedGroup.invitations.length > 0 && (
-                          <div className="space-y-2">
-                            <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                              Códigos e invitaciones al grupo
+                  ) : (
+                    <div className="glass-panel rounded-3xl p-5 sm:p-6 space-y-6">
+                      <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-200/60 dark:border-slate-800/70 pb-4">
+                        <div className="flex items-center gap-3">
+                          <Avatar
+                            name={selectedGroup.group.name}
+                            src={selectedGroup.group.imageUrl}
+                            size="lg"
+                          />
+                          <div>
+                            <h3 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+                              {selectedGroup.group.name}
+                            </h3>
+                            <p className="text-xs text-slate-500">
+                              {selectedGroup.group.description || 'Grupo de estudio'}
                             </p>
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setShareGroupModal(selectedGroup.group)}
+                            className="glass-control inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-800"
+                          >
+                            <Share2 className="w-3.5 h-3.5" />
+                            <span>Compartir enlace</span>
+                          </button>
+                          {selectedGroup.group.conversationId && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenConversation(selectedGroup.group.conversationId!)}
+                              className="liquid-btn-primary inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold text-white"
+                            >
+                              <MessageSquare className="w-3.5 h-3.5" />
+                              <span>Abrir chat grupal</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              leaveOrDeleteGroup(
+                                selectedGroup.group,
+                                selectedGroup.myRole === 'OWNER'
+                              )
+                            }
+                            className="glass-control rounded-xl px-3 py-2 text-xs font-medium text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30"
+                          >
+                            {selectedGroup.myRole === 'OWNER' ? 'Eliminar grupo' : 'Salir'}
+                          </button>
+                        </div>
+                      </div>
+
+                      {selectedGroup.invitations.length > 0 && (
+                        <div className="space-y-2">
+                          <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                            Códigos e invitaciones al grupo
+                          </p>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                             {selectedGroup.invitations.map((inv) => (
                               <div
                                 key={inv.id}
-                                className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-800 px-3 py-2 text-xs"
+                                className="glass-control flex items-center justify-between gap-3 rounded-xl px-3 py-2 text-xs"
                               >
                                 <span
                                   className={`font-mono font-semibold ${
@@ -736,7 +725,7 @@ export function SocialView({ onOpenConversation }: { onOpenConversation: (convId
                                 {inv.isRevoked ? (
                                   <span className="text-red-500">Revocado</span>
                                 ) : (
-                                  <div className="flex items-center gap-3">
+                                  <div className="flex items-center gap-2.5">
                                     <button
                                       type="button"
                                       onClick={() => {
@@ -779,42 +768,53 @@ export function SocialView({ onOpenConversation }: { onOpenConversation: (convId
                               </div>
                             ))}
                           </div>
-                        )}
-
-                        <div className="space-y-2">
-                          <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                            Miembros ({selectedGroup.members.length})
-                          </p>
-                          <div className="divide-y divide-slate-100 dark:divide-slate-800">
-                            {selectedGroup.members.map((m) => (
-                              <div key={m.profileId} className="py-2 flex items-center justify-between">
-                                <div className="flex items-center gap-2.5">
-                                  <Avatar name={m.displayName} src={m.avatarUrl} size="sm" />
-                                  <span className="text-sm font-medium">{m.displayName}</span>
-                                  <span className="text-xs text-slate-400">@{m.username}</span>
-                                </div>
-                                <span className="text-xs text-slate-400">
-                                  {m.role === 'OWNER' ? 'Propietario' : 'Miembro'}
-                                </span>
-                              </div>
-                            ))}
-                          </div>
                         </div>
-                      </>
-                    )}
+                      )}
 
-                    {groupSubTab === 'polls' && (
-                      <PollsSection fixedScopeType="GROUP" fixedScopeId={selectedGroup.group.id} />
-                    )}
+                      <div className="space-y-2">
+                        <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                          Miembros ({selectedGroup.members.length})
+                        </p>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {selectedGroup.members.map((m) => (
+                            <div
+                              key={m.profileId}
+                              className="glass-control rounded-xl px-3 py-2 flex items-center justify-between gap-2"
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <Avatar name={m.displayName} src={m.avatarUrl} size="sm" />
+                                <div className="min-w-0">
+                                  <p className="text-xs font-semibold truncate">{m.displayName}</p>
+                                  <p className="text-[11px] text-slate-400 truncate">@{m.username}</p>
+                                </div>
+                              </div>
+                              <span className="text-[11px] text-slate-500 shrink-0">
+                                {m.role === 'OWNER' ? 'Propietario' : 'Miembro'}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
 
-                    {groupSubTab === 'events' && (
-                      <EventsSection fixedScopeType="GROUP" fixedScopeId={selectedGroup.group.id} />
-                    )}
-                  </div>
-                )}
+                      <div className="grid grid-cols-1 xl:grid-cols-2 gap-5 pt-2 border-t border-slate-200/60 dark:border-slate-800/70">
+                        <div className="min-w-0">
+                          <PollsSection fixedScopeType="GROUP" fixedScopeId={selectedGroup.group.id} />
+                        </div>
+                        <div className="min-w-0">
+                          <EventsSection fixedScopeType="GROUP" fixedScopeId={selectedGroup.group.id} />
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
-            </div>
-          )}
+            )}
+          </section>
+
+          {/* 3. Invitaciones personales y enlaces */}
+          <section className="glass-panel rounded-3xl p-5 sm:p-6">
+            <InvitationsTab />
+          </section>
         </div>
       )}
 

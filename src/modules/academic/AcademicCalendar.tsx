@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
+  Edit3,
   Plus,
   Presentation,
   Sparkles,
@@ -63,6 +64,7 @@ export function AcademicCalendar({
   const [cursor, setCursor] = useState<Date>(() => new Date());
   const [modalOpen, setModalOpen] = useState(false);
   const [selectedItem, setSelectedItem] = useState<UnifiedItem | null>(null);
+  const [subjectFilter, setSubjectFilter] = useState<string>('ALL');
 
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
@@ -71,11 +73,25 @@ export function AcademicCalendar({
   const [startAt, setStartAt] = useState(() => new Date().toISOString().slice(0, 16));
   const [saving, setSaving] = useState(false);
 
+  // Inline edit state for selectedItem (EVENT)
+  const [editingEvent, setEditingEvent] = useState(false);
+  const [editTitle, setEditTitle] = useState('');
+  const [editDescription, setEditDescription] = useState('');
+  const [editEventType, setEditEventType] = useState<'PERSONAL' | 'STUDY' | 'OTHER'>('PERSONAL');
+  const [editSubjectId, setEditSubjectId] = useState('');
+  const [editStartAt, setEditStartAt] = useState('');
+  const [savingEdit, setSavingEdit] = useState(false);
+
   const subjectMap = useMemo(() => new Map(subjects.map((s) => [s.id, s])), [subjects]);
+  const eventMap = useMemo(() => new Map(events.map((e) => [e.id, e])), [events]);
 
   const itemsByDay = useMemo(() => {
     const map = new Map<string, UnifiedItem[]>();
     const pushItem = (item: UnifiedItem) => {
+      if (subjectFilter !== 'ALL') {
+        if (subjectFilter === 'GENERAL' && item.subjectId !== null) return;
+        if (subjectFilter !== 'GENERAL' && item.subjectId !== subjectFilter) return;
+      }
       if (!map.has(item.dateStr)) map.set(item.dateStr, []);
       map.get(item.dateStr)!.push(item);
     };
@@ -154,7 +170,7 @@ export function AcademicCalendar({
     }
 
     return map;
-  }, [tasks, exams, events, communityEvents, subjectMap]);
+  }, [tasks, exams, events, communityEvents, subjectMap, subjectFilter]);
 
   const shiftCursor = (dir: number) => {
     const next = new Date(cursor);
@@ -195,9 +211,59 @@ export function AcademicCalendar({
       await apiFetch(`/api/academic/calendar-events/${id}`, { method: 'DELETE' });
       showToast('Evento eliminado.', 'info');
       setSelectedItem(null);
+      setEditingEvent(false);
       onReload();
     } catch {
       showToast('No se pudo eliminar el evento.', 'error');
+    }
+  };
+
+  const openItemDetail = (item: UnifiedItem) => {
+    setSelectedItem(item);
+    setEditingEvent(false);
+    if (item.kind === 'EVENT') {
+      const ev = eventMap.get(item.rawId);
+      if (ev) {
+        setEditTitle(ev.title);
+        setEditDescription(ev.description || '');
+        setEditEventType(
+          (['PERSONAL', 'STUDY', 'OTHER'].includes(ev.eventType)
+            ? ev.eventType
+            : 'PERSONAL') as 'PERSONAL' | 'STUDY' | 'OTHER'
+        );
+        setEditSubjectId(ev.subjectId || '');
+        const dt = new Date(ev.startAt);
+        const localIso = new Date(dt.getTime() - dt.getTimezoneOffset() * 60000)
+          .toISOString()
+          .slice(0, 16);
+        setEditStartAt(localIso);
+      }
+    }
+  };
+
+  const handleUpdateEvent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedItem || selectedItem.kind !== 'EVENT') return;
+    setSavingEdit(true);
+    try {
+      await apiFetch(`/api/academic/calendar-events/${selectedItem.rawId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          title: editTitle.trim(),
+          description: editDescription,
+          eventType: editEventType,
+          subjectId: editSubjectId || null,
+          startAt: new Date(editStartAt).toISOString(),
+        }),
+      });
+      showToast('Evento actualizado.', 'success');
+      setEditingEvent(false);
+      setSelectedItem(null);
+      onReload();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'No se pudo actualizar el evento.', 'error');
+    } finally {
+      setSavingEdit(false);
     }
   };
 
@@ -308,6 +374,49 @@ export function AcademicCalendar({
         </div>
       </div>
 
+      {/* Subject Filter Strip */}
+      {subjects.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 px-1">
+          <button
+            type="button"
+            onClick={() => setSubjectFilter('ALL')}
+            className={`rounded-xl px-3 py-1.5 text-xs font-medium transition-colors ${
+              subjectFilter === 'ALL'
+                ? 'bg-slate-900 dark:bg-blue-600 text-white'
+                : 'glass-control text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800'
+            }`}
+          >
+            Todas
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubjectFilter('GENERAL')}
+            className={`rounded-xl px-3 py-1.5 text-xs font-medium transition-colors ${
+              subjectFilter === 'GENERAL'
+                ? 'bg-slate-900 dark:bg-blue-600 text-white'
+                : 'glass-control text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800'
+            }`}
+          >
+            General
+          </button>
+          {subjects.map((s) => (
+            <button
+              key={s.id}
+              type="button"
+              onClick={() => setSubjectFilter(s.id)}
+              className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition-colors ${
+                subjectFilter === s.id
+                  ? 'bg-slate-900 dark:bg-blue-600 text-white'
+                  : 'glass-control text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-800'
+              }`}
+            >
+              <span className="h-2 w-2 rounded-full shrink-0" style={{ backgroundColor: s.color }} />
+              <span>{s.name}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
       {/* Legend */}
       <div className="flex flex-wrap items-center gap-4 text-xs text-slate-500 dark:text-slate-400 px-1">
         <span>Leyenda:</span>
@@ -358,7 +467,7 @@ export function AcademicCalendar({
                       <button
                         key={item.id}
                         type="button"
-                        onClick={() => setSelectedItem(item)}
+                        onClick={() => openItemDetail(item)}
                         className={`w-full text-left rounded border px-1.5 py-0.5 text-[11px] truncate hover:brightness-95 transition-all ${kindColor(
                           item.kind
                         )}`}
@@ -411,7 +520,7 @@ export function AcademicCalendar({
                       <button
                         key={item.id}
                         type="button"
-                        onClick={() => setSelectedItem(item)}
+                        onClick={() => openItemDetail(item)}
                         className={`w-full text-left rounded-lg border p-2 text-xs hover:brightness-95 transition-all ${kindColor(
                           item.kind
                         )}`}
@@ -451,13 +560,13 @@ export function AcademicCalendar({
                 {dayItems.map((item) => (
                   <div
                     key={item.id}
-                    onClick={() => setSelectedItem(item)}
+                    onClick={() => openItemDetail(item)}
                     role="button"
                     tabIndex={0}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
-                        setSelectedItem(item);
+                        openItemDetail(item);
                       }
                     }}
                     className={`rounded-xl border p-3.5 flex items-center justify-between gap-4 cursor-pointer hover:brightness-95 transition-all ${kindColor(
@@ -495,7 +604,10 @@ export function AcademicCalendar({
       {/* DETAIL MODAL FOR CLICKED CALENDAR ITEM */}
       <Modal
         open={Boolean(selectedItem)}
-        onClose={() => setSelectedItem(null)}
+        onClose={() => {
+          setSelectedItem(null);
+          setEditingEvent(false);
+        }}
         title={selectedItem?.title || ''}
         subtitle={
           selectedItem
@@ -505,82 +617,207 @@ export function AcademicCalendar({
       >
         {selectedItem && (
           <div className="space-y-4">
-            <p className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-              Fecha:{' '}
-              {new Date(`${selectedItem.dateStr}T12:00:00`).toLocaleDateString('es-ES', {
-                weekday: 'long',
-                day: 'numeric',
-                month: 'long',
-                year: 'numeric',
-              })}
-            </p>
-
-            {selectedItem.detailText ? (
-              <div className="rounded-xl bg-slate-50 dark:bg-slate-950/60 p-4 text-sm text-slate-700 dark:text-slate-200 whitespace-pre-wrap">
-                {selectedItem.detailText}
-              </div>
+            {editingEvent && selectedItem.kind === 'EVENT' ? (
+              <form onSubmit={handleUpdateEvent} className="space-y-3">
+                <div>
+                  <label className="block text-xs font-medium mb-1">Título</label>
+                  <input
+                    type="text"
+                    required
+                    value={editTitle}
+                    onChange={(e) => setEditTitle(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium mb-1">Tipo</label>
+                    <select
+                      value={editEventType}
+                      onChange={(e) => setEditEventType(e.target.value as 'PERSONAL' | 'STUDY' | 'OTHER')}
+                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                    >
+                      <option value="PERSONAL">Evento personal</option>
+                      <option value="STUDY">Sesión de estudio</option>
+                      <option value="OTHER">Otro</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium mb-1">Fecha y hora</label>
+                    <input
+                      type="datetime-local"
+                      required
+                      value={editStartAt}
+                      onChange={(e) => setEditStartAt(e.target.value)}
+                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium mb-1">Asignatura</label>
+                  <select
+                    value={editSubjectId}
+                    onChange={(e) => setEditSubjectId(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                  >
+                    <option value="">Ninguna</option>
+                    {subjects.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium mb-1">Descripción</label>
+                  <textarea
+                    rows={2}
+                    value={editDescription}
+                    onChange={(e) => setEditDescription(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditingEvent(false)}
+                    className="rounded-lg border border-slate-200 dark:border-slate-700 px-3.5 py-2 text-xs font-medium"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingEdit}
+                    className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                  >
+                    {savingEdit ? 'Guardando...' : 'Guardar cambios'}
+                  </button>
+                </div>
+              </form>
             ) : (
-              <p className="text-xs text-slate-400">Sin notas adicionales.</p>
+              <>
+                <p className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                  Fecha:{' '}
+                  {new Date(`${selectedItem.dateStr}T12:00:00`).toLocaleDateString('es-ES', {
+                    weekday: 'long',
+                    day: 'numeric',
+                    month: 'long',
+                    year: 'numeric',
+                  })}
+                </p>
+
+                {selectedItem.detailText ? (
+                  <div className="rounded-xl bg-slate-50 dark:bg-slate-950/60 p-4 text-sm text-slate-700 dark:text-slate-200 whitespace-pre-wrap">
+                    {selectedItem.detailText}
+                  </div>
+                ) : (
+                  <p className="text-xs text-slate-400">Sin notas adicionales.</p>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200/70 dark:border-slate-800">
+                  {selectedItem.kind === 'EXAM' && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        window.dispatchEvent(
+                          new CustomEvent('mystudent:navigate', {
+                            detail: {
+                              route: 'ai',
+                              aiTool: 'assessments',
+                              subjectId: selectedItem.subjectId || null,
+                              aiPrompt: `${selectedItem.title}${
+                                selectedItem.detailText ? ` — ${selectedItem.detailText}` : ''
+                              }`,
+                            },
+                          })
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-xl liquid-btn-primary px-3.5 py-2 text-xs font-semibold text-white"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>Preparar examen con IA</span>
+                    </button>
+                  )}
+
+                  {selectedItem.kind === 'TASK' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedItem(null);
+                        window.dispatchEvent(
+                          new CustomEvent('mystudent:navigate', {
+                            detail: { route: 'study', subTab: 'tasks' },
+                          })
+                        );
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3.5 py-2 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800"
+                    >
+                      <span>Ir a Deberes</span>
+                    </button>
+                  )}
+
+                  {selectedItem.kind === 'EXAM' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedItem(null);
+                        window.dispatchEvent(
+                          new CustomEvent('mystudent:navigate', {
+                            detail: { route: 'study', subTab: 'exams' },
+                          })
+                        );
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3.5 py-2 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800"
+                    >
+                      <span>Ir a Exámenes</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      window.dispatchEvent(
+                        new CustomEvent('mystudent:navigate', {
+                          detail: {
+                            route: 'ai',
+                            aiTool: 'whiteboard',
+                            subjectId: selectedItem.subjectId || null,
+                            aiPrompt: `${selectedItem.title}${
+                              selectedItem.detailText ? `\n\n${selectedItem.detailText}` : ''
+                            }`,
+                          },
+                        })
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3.5 py-2 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800"
+                  >
+                    <Presentation className="w-3.5 h-3.5" />
+                    <span>Abrir en Pizarra IA</span>
+                  </button>
+
+                  {selectedItem.deletable && (
+                    <div className="flex items-center gap-2 ml-auto">
+                      <button
+                        type="button"
+                        onClick={() => setEditingEvent(true)}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3.5 py-2 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" />
+                        <span>Editar evento</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteEvent(selectedItem.rawId)}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-red-200 dark:border-red-900 px-3.5 py-2 text-xs font-medium text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Eliminar</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </>
             )}
-
-            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200/70 dark:border-slate-800">
-              {selectedItem.kind === 'EXAM' && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    window.dispatchEvent(
-                      new CustomEvent('mystudent:navigate', {
-                        detail: {
-                          route: 'ai',
-                          aiTool: 'assessments',
-                          subjectId: selectedItem.subjectId || null,
-                          aiPrompt: `${selectedItem.title}${
-                            selectedItem.detailText ? ` — ${selectedItem.detailText}` : ''
-                          }`,
-                        },
-                      })
-                    )
-                  }
-                  className="inline-flex items-center gap-1.5 rounded-xl liquid-btn-primary px-3.5 py-2 text-xs font-semibold text-white"
-                >
-                  <Sparkles className="w-3.5 h-3.5" />
-                  <span>Preparar examen con IA</span>
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={() =>
-                  window.dispatchEvent(
-                    new CustomEvent('mystudent:navigate', {
-                      detail: {
-                        route: 'ai',
-                        aiTool: 'whiteboard',
-                        subjectId: selectedItem.subjectId || null,
-                        aiPrompt: `${selectedItem.title}${
-                          selectedItem.detailText ? `\n\n${selectedItem.detailText}` : ''
-                        }`,
-                      },
-                    })
-                  )
-                }
-                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3.5 py-2 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800"
-              >
-                <Presentation className="w-3.5 h-3.5" />
-                <span>Abrir en Pizarra IA</span>
-              </button>
-
-              {selectedItem.deletable && (
-                <button
-                  type="button"
-                  onClick={() => void handleDeleteEvent(selectedItem.rawId)}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-red-200 dark:border-red-900 px-3.5 py-2 text-xs font-medium text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 ml-auto"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>Eliminar</span>
-                </button>
-              )}
-            </div>
           </div>
         )}
       </Modal>

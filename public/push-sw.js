@@ -1,12 +1,4 @@
-// MyStudent Service Worker — Web Push Notifications & Navigation Handling
-
-self.addEventListener('install', (event) => {
-  event.waitUntil(self.skipWaiting());
-});
-
-self.addEventListener('activate', (event) => {
-  event.waitUntil(self.clients.claim());
-});
+// MyStudent Push Notification & Notification Click Handler (imported by Workbox SW)
 
 self.addEventListener('push', (event) => {
   if (!event.data) return;
@@ -33,6 +25,8 @@ self.addEventListener('push', (event) => {
   const options = {
     body: payload.body,
     tag: payload.tag,
+    icon: '/pwa-192x192.png',
+    badge: '/pwa-192x192.png',
     renotify: true,
     data: {
       url: payload.url || '/',

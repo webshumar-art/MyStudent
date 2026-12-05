@@ -1,5 +1,5 @@
 import { eq } from 'drizzle-orm';
-import { db } from '../db/index.ts';
+import { db, isDatabaseConfigured } from '../db/index.ts';
 import {
   DEFAULT_PRIVACY_SETTINGS,
   legalCompliancePlaceholders,
@@ -119,7 +119,30 @@ export const PLACEHOLDER_FIELD_LABELS: Array<{
   { key: 'legalBasesMatrix', label: 'Matriz definitiva de bases jurídicas por tratamiento' },
 ];
 
-export async function ensureLegalPlaceholderRow() {
+export async function ensureLegalPlaceholderRow(): Promise<
+  typeof legalCompliancePlaceholders.$inferSelect
+> {
+  if (!isDatabaseConfigured()) {
+    return {
+      id: 'default',
+      controllerIdentity: '',
+      taxIdNif: '',
+      legalAddress: '',
+      fiscalAddress: '',
+      legalContactEmail: '',
+      dpoContact: '',
+      legalRepresentatives: '',
+      contractedProcessors: '',
+      dataLocationsTransfers: '',
+      retentionSchedules: '',
+      legalBasesMatrix: '',
+      lastLegalReviewNote: '',
+      under14RegistrationEnabled: false,
+      minorUnder14ProcedureValidated: false,
+      updatedBy: null,
+      updatedAt: new Date(),
+    };
+  }
   const [existing] = await db
     .select()
     .from(legalCompliancePlaceholders)

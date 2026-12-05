@@ -7,17 +7,20 @@ import {
   Clock,
   FileText,
   Layers,
+  Plus,
+  Presentation,
   Send,
   Sparkles,
   Target,
   Timer,
   TrendingUp,
+  Users,
 } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
 import { useAuth } from '../../contexts/AuthContext.tsx';
 import { LoadingState } from '../../components/ui/LoadingState.tsx';
 import { EmptyState } from '../../components/ui/EmptyState.tsx';
-import type { AppRoute, LevelInfo } from '../../types/mystudent.ts';
+import type { AnyAppRoute, LevelInfo } from '../../types/mystudent.ts';
 
 interface DashboardData {
   levelInfo: LevelInfo;
@@ -89,10 +92,18 @@ interface DashboardData {
     progress: number;
     completed: boolean;
   }>;
+  studyRoomsPreview?: Array<{
+    id: string;
+    name: string;
+    subjectLabel: string;
+    topic: string;
+    visibility: string;
+    activeMembersCount: number;
+  }>;
 }
 
 interface DashboardViewProps {
-  onNavigate: (route: AppRoute, subTab?: string) => void;
+  onNavigate: (route: AnyAppRoute, subTab?: string) => void;
 }
 
 export function DashboardView({ onNavigate }: DashboardViewProps) {
@@ -144,6 +155,23 @@ export function DashboardView({ onNavigate }: DashboardViewProps) {
   const handlePromptSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     launchAI('chat', aiPrompt.trim());
+  };
+
+  const launchAcademic = (subTab: 'notes' | 'tasks' | 'exams' | 'subjects', action?: 'create') => {
+    try {
+      sessionStorage.setItem(
+        'mystudent_academic_launch',
+        JSON.stringify({ subTab, action, ts: Date.now() })
+      );
+    } catch {
+      // ignore storage issues
+    }
+    window.dispatchEvent(
+      new CustomEvent('mystudent:academic-launch', {
+        detail: { subTab, action },
+      })
+    );
+    onNavigate('study', subTab);
   };
 
   if (loading) {
@@ -232,7 +260,7 @@ export function DashboardView({ onNavigate }: DashboardViewProps) {
           </div>
           <button
             type="button"
-            onClick={() => onNavigate('study')}
+            onClick={() => onNavigate('study', 'focus')}
             className="rounded-xl bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700"
           >
             Continuar estudiando
@@ -312,6 +340,50 @@ export function DashboardView({ onNavigate }: DashboardViewProps) {
         </div>
       </section>
 
+      {/* Quick Academic & Study Actions */}
+      <section className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          onClick={() => launchAcademic('notes', 'create')}
+          className="glass-control inline-flex items-center gap-1.5 rounded-2xl px-3.5 py-2 min-h-[40px] text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-white dark:hover:bg-slate-800 whitespace-nowrap"
+        >
+          <Plus className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+          <span>Nuevo apunte</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => launchAcademic('tasks', 'create')}
+          className="glass-control inline-flex items-center gap-1.5 rounded-2xl px-3.5 py-2 min-h-[40px] text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-white dark:hover:bg-slate-800 whitespace-nowrap"
+        >
+          <Plus className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+          <span>Nueva tarea</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => launchAcademic('exams', 'create')}
+          className="glass-control inline-flex items-center gap-1.5 rounded-2xl px-3.5 py-2 min-h-[40px] text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-white dark:hover:bg-slate-800 whitespace-nowrap"
+        >
+          <Plus className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+          <span>Nuevo examen</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => launchAcademic('subjects', 'create')}
+          className="glass-control inline-flex items-center gap-1.5 rounded-2xl px-3.5 py-2 min-h-[40px] text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-white dark:hover:bg-slate-800 whitespace-nowrap"
+        >
+          <Plus className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+          <span>Asignatura</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => onNavigate('study', 'study_rooms')}
+          className="glass-control inline-flex items-center gap-1.5 rounded-2xl px-3.5 py-2 min-h-[40px] text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-white dark:hover:bg-slate-800 whitespace-nowrap"
+        >
+          <Presentation className="w-3.5 h-3.5" />
+          <span>Study Rooms</span>
+        </button>
+      </section>
+
       {/* Academic Summary KPIs */}
       <section className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
         <button
@@ -358,7 +430,7 @@ export function DashboardView({ onNavigate }: DashboardViewProps) {
 
         <button
           type="button"
-          onClick={() => onNavigate('study')}
+          onClick={() => onNavigate('study', 'focus')}
           className="glass-panel text-left rounded-2xl p-4 hover:border-blue-400/70 transition-colors"
         >
           <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Estudio semanal</p>
@@ -382,7 +454,7 @@ export function DashboardView({ onNavigate }: DashboardViewProps) {
               </h2>
               <button
                 type="button"
-                onClick={() => onNavigate('academic', 'calendar')}
+                onClick={() => onNavigate('calendar')}
                 className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
               >
                 <span>Calendario</span>
@@ -544,7 +616,7 @@ export function DashboardView({ onNavigate }: DashboardViewProps) {
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-2.5">
               <button
                 type="button"
-                onClick={() => onNavigate('study')}
+                onClick={() => onNavigate('study', 'focus')}
                 className="flex items-center justify-between rounded-xl border border-slate-200 dark:border-slate-800 p-3.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors"
               >
                 <div className="flex items-center gap-3">
@@ -576,6 +648,83 @@ export function DashboardView({ onNavigate }: DashboardViewProps) {
                 <ArrowRight className="w-4 h-4 text-slate-400" />
               </button>
             </div>
+          </section>
+
+          <section className="glass-panel rounded-2xl p-5 sm:p-6 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                Comunidad y Study Rooms
+              </h2>
+              <button
+                type="button"
+                onClick={() => onNavigate('study', 'study_rooms')}
+                className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
+              >
+                <span>Ver salas</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 pb-3 border-b border-slate-100 dark:border-slate-800">
+              <span className="tabular-nums">
+                {summary.classesCount} clases · {summary.groupsCount} grupos
+              </span>
+              <button
+                type="button"
+                onClick={() => onNavigate('community', 'social')}
+                className="inline-flex items-center gap-1 font-medium text-slate-700 dark:text-slate-200 hover:text-blue-600"
+              >
+                <Users className="w-3.5 h-3.5" />
+                <span>Abrir Comunidad</span>
+              </button>
+            </div>
+
+            {!data.studyRoomsPreview || data.studyRoomsPreview.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-slate-200 dark:border-slate-800 p-4 text-center space-y-2">
+                <p className="text-xs font-medium text-slate-700 dark:text-slate-200">
+                  No hay salas activas ahora mismo
+                </p>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('study', 'study_rooms')}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 min-h-[38px] text-xs font-semibold text-white hover:bg-blue-700"
+                >
+                  <Presentation className="w-3.5 h-3.5" />
+                  <span>Crear o explorar Study Rooms</span>
+                </button>
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                {data.studyRoomsPreview.map((room) => (
+                  <button
+                    key={room.id}
+                    type="button"
+                    onClick={() =>
+                      window.dispatchEvent(
+                        new CustomEvent('mystudent:navigate', {
+                          detail: { route: 'study', subTab: 'study_rooms', roomId: room.id },
+                        })
+                      )
+                    }
+                    className="w-full py-2.5 flex items-center justify-between gap-3 text-left hover:opacity-80 transition-opacity"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium text-slate-900 dark:text-white truncate">
+                        {room.name}
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                        {room.subjectLabel}
+                        {room.topic ? ` · ${room.topic}` : ''} ·{' '}
+                        <span className="tabular-nums">
+                          {room.activeMembersCount} activos
+                        </span>
+                      </p>
+                    </div>
+                    <ArrowRight className="w-4 h-4 text-slate-400 shrink-0" />
+                  </button>
+                ))}
+              </div>
+            )}
           </section>
 
           <section className="glass-panel rounded-2xl p-5 sm:p-6">

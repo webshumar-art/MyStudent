@@ -1,6 +1,7 @@
+import crypto from 'crypto';
 import { Router } from 'express';
 import { and, count, eq, ne } from 'drizzle-orm';
-import { db } from '../db/index.ts';
+import { db, isDatabaseConfigured } from '../db/index.ts';
 import {
   classMembers,
   classScheduleEntries,
@@ -18,12 +19,59 @@ import {
   subjects,
   tasks,
 } from '../db/schema.ts';
-import { requireAuth, type AuthRequest } from '../middleware/auth.ts';
+import {
+  deleteMockProfileById,
+  requireAuth,
+  updateMockProfileById,
+  type AuthRequest,
+  type ProfileRecord,
+} from '../middleware/auth.ts';
 import { createRateLimiter } from '../middleware/rate-limit.ts';
 import { calculateLevelInfo, ensureStructuralCatalogs } from '../services/gamification.ts';
 import { acceptInvitationCodeOrToken } from '../services/growth.ts';
 import { deleteSupabaseUser } from '../services/supabase-admin.ts';
 import { trackAnalyticsEvent } from '../services/analytics.ts';
+
+const mockSubjectsByUser = new Map<
+  string,
+  Array<{ id: string; userId: string; name: string; color: string; description: string }>
+>();
+const mockScheduleByUser = new Map<
+  string,
+  Array<{
+    id: string;
+    userId: string;
+    subjectId: string | null;
+    subjectName: string;
+    dayOfWeek: number;
+    startTime: string;
+    endTime: string;
+    classroom: string;
+    teacher: string;
+    color: string;
+  }>
+>();
+
+async function saveProfilePatch(
+  current: ProfileRecord,
+  patch: Partial<ProfileRecord>
+): Promise<ProfileRecord> {
+  if (!isDatabaseConfigured()) {
+    return (
+      updateMockProfileById(current.id, patch) || {
+        ...current,
+        ...patch,
+        updatedAt: new Date(),
+      }
+    );
+  }
+  const [updated] = await db
+    .update(profiles)
+    .set(patch)
+    .where(eq(profiles.id, current.id))
+    .returning();
+  return updated || { ...current, ...patch };
+}
 
 const router = Router();
 
@@ -121,6 +169,16 @@ router.get('/check-username', requireAuth, async (req: AuthRequest, res) => {
 router.get('/onboarding/state', requireAuth, async (req: AuthRequest, res) => {
   try {
     const userId = req.profile!.id;
+    if (!isDatabaseConfigured()) {
+      return res.json({
+        onboardingStep: req.profile!.onboardingStep || 1,
+        onboardingCompleted: req.profile!.onboardingCompleted,
+        subjects: mockSubjectsByUser.get(userId) || [],
+        scheduleEntries: mockScheduleByUser.get(userId) || [],
+        classesCount: 0,
+        groupsCount: 0,
+      });
+    }
     const [mySubjects, mySchedule, myClassesCount, myGroupsCount] = await Promise.all([
       db.select().from(subjects).where(eq(subjects.userId, userId)),
       db.select().from(classScheduleEntries).where(eq(classScheduleEntries.userId, userId)),
@@ -200,20 +258,16 @@ router.post('/onboarding/step', requireAuth, onboardingLimiter, async (req: Auth
         return res.status(409).json({ error: 'Ese nombre de usuario ya está en uso.' });
       }
 
-      const [updated] = await db
-        .update(profiles)
-        .set({
-          firstName,
-          lastName,
-          displayName: `${firstName} ${lastName}`.trim(),
-          username,
-          bio,
-          avatarUrl,
-          onboardingStep: Math.max(p.onboardingStep || 1, 2),
-          updatedAt: new Date(),
-        })
-        .where(eq(profiles.id, userId))
-        .returning();
+      const updated = await saveProfilePatch(p, {
+        firstName,
+        lastName,
+        displayName: `${firstName} ${lastName}`.trim(),
+        username,
+        bio,
+        avatarUrl,
+        onboardingStep: Math.max(p.onboardingStep || 1, 2),
+        updatedAt: new Date(),
+      });
 
       return res.json({ profile: formatProfile(updated, req.authUser?.emailVerified) });
     }
@@ -225,23 +279,21 @@ router.post('/onboarding/step', requireAuth, onboardingLimiter, async (req: Auth
         return res.status(400).json({ error: 'Selecciona tu nivel educativo y tu curso.' });
       }
 
-      const [updated] = await db
-        .update(profiles)
-        .set({
-          educationLevel,
-          course,
-          onboardingStep: Math.max(p.onboardingStep || 1, 3),
-          updatedAt: new Date(),
-        })
-        .where(eq(profiles.id, userId))
-        .returning();
+      const updated = await saveProfilePatch(p, {
+        educationLevel,
+        course,
+        onboardingStep: Math.max(p.onboardingStep || 1, 3),
+        updatedAt: new Date(),
+      });
 
       return res.json({ profile: formatProfile(updated, req.authUser?.emailVerified) });
     }
 
     if (step === 3) {
       if (action !== 'skip' && Array.isArray(req.body.subjects)) {
-        const existing = await db.select().from(subjects).where(eq(subjects.userId, userId));
+        const existing = !isDatabaseConfigured()
+          ? mockSubjectsByUser.get(userId) || []
+          : await db.select().from(subjects).where(eq(subjects.userId, userId));
         const existingNames = new Set(existing.map((s) => s.name.trim().toLowerCase()));
 
         const toInsert: Array<{ userId: string; name: string; color: string; description: string }> =
@@ -257,25 +309,29 @@ router.post('/onboarding/step', requireAuth, onboardingLimiter, async (req: Auth
           }
         }
         if (toInsert.length > 0) {
-          await db.insert(subjects).values(toInsert);
+          if (!isDatabaseConfigured()) {
+            const list = mockSubjectsByUser.get(userId) || [];
+            list.push(...toInsert.map((item) => ({ id: crypto.randomUUID(), ...item })));
+            mockSubjectsByUser.set(userId, list);
+          } else {
+            await db.insert(subjects).values(toInsert);
+          }
         }
       }
 
-      const [updated] = await db
-        .update(profiles)
-        .set({
-          onboardingStep: Math.max(p.onboardingStep || 1, 4),
-          updatedAt: new Date(),
-        })
-        .where(eq(profiles.id, userId))
-        .returning();
+      const updated = await saveProfilePatch(p, {
+        onboardingStep: Math.max(p.onboardingStep || 1, 4),
+        updatedAt: new Date(),
+      });
 
       return res.json({ profile: formatProfile(updated, req.authUser?.emailVerified) });
     }
 
     if (step === 4) {
       if (action !== 'skip' && Array.isArray(req.body.entries)) {
-        const mySubjects = await db.select().from(subjects).where(eq(subjects.userId, userId));
+        const mySubjects = !isDatabaseConfigured()
+          ? mockSubjectsByUser.get(userId) || []
+          : await db.select().from(subjects).where(eq(subjects.userId, userId));
         const subjectByName = new Map(mySubjects.map((s) => [s.name.toLowerCase(), s]));
 
         const toInsert: Array<{
@@ -326,18 +382,20 @@ router.post('/onboarding/step', requireAuth, onboardingLimiter, async (req: Auth
         }
 
         if (toInsert.length > 0) {
-          await db.insert(classScheduleEntries).values(toInsert);
+          if (!isDatabaseConfigured()) {
+            const list = mockScheduleByUser.get(userId) || [];
+            list.push(...toInsert.map((item) => ({ id: crypto.randomUUID(), ...item })));
+            mockScheduleByUser.set(userId, list);
+          } else {
+            await db.insert(classScheduleEntries).values(toInsert);
+          }
         }
       }
 
-      const [updated] = await db
-        .update(profiles)
-        .set({
-          onboardingStep: Math.max(p.onboardingStep || 1, 5),
-          updatedAt: new Date(),
-        })
-        .where(eq(profiles.id, userId))
-        .returning();
+      const updated = await saveProfilePatch(p, {
+        onboardingStep: Math.max(p.onboardingStep || 1, 5),
+        updatedAt: new Date(),
+      });
 
       return res.json({ profile: formatProfile(updated, req.authUser?.emailVerified) });
     }
@@ -345,21 +403,17 @@ router.post('/onboarding/step', requireAuth, onboardingLimiter, async (req: Auth
     if (step === 5) {
       let joinResult: Awaited<ReturnType<typeof acceptInvitationCodeOrToken>> | null = null;
       const code = String(req.body.code || '').trim();
-      if (action !== 'skip' && code) {
+      if (action !== 'skip' && code && isDatabaseConfigured()) {
         joinResult = await acceptInvitationCodeOrToken(userId, code);
         if (!joinResult.ok) {
           return res.status(joinResult.status).json({ error: joinResult.error });
         }
       }
 
-      const [updated] = await db
-        .update(profiles)
-        .set({
-          onboardingStep: Math.max(p.onboardingStep || 1, 6),
-          updatedAt: new Date(),
-        })
-        .where(eq(profiles.id, userId))
-        .returning();
+      const updated = await saveProfilePatch(p, {
+        onboardingStep: Math.max(p.onboardingStep || 1, 6),
+        updatedAt: new Date(),
+      });
 
       return res.json({
         profile: formatProfile(updated, req.authUser?.emailVerified),
@@ -375,27 +429,25 @@ router.post('/onboarding/step', requireAuth, onboardingLimiter, async (req: Auth
       }
 
       const now = new Date();
-      const [updated] = await db
-        .update(profiles)
-        .set({
-          onboardingCompleted: true,
-          onboardingStep: 6,
-          updatedAt: now,
-        })
-        .where(eq(profiles.id, userId))
-        .returning();
+      const updated = await saveProfilePatch(p, {
+        onboardingCompleted: true,
+        onboardingStep: 6,
+        updatedAt: now,
+      });
 
       // Mark referral onboarding conversion if referred
-      await db
-        .update(referrals)
-        .set({ onboardingCompletedAt: now })
-        .where(eq(referrals.referredUserId, userId));
+      if (isDatabaseConfigured()) {
+        await db
+          .update(referrals)
+          .set({ onboardingCompletedAt: now })
+          .where(eq(referrals.referredUserId, userId));
 
-      void trackAnalyticsEvent({
-        eventName: 'onboarding_completed',
-        module: 'auth',
-        userId,
-      });
+        void trackAnalyticsEvent({
+          eventName: 'onboarding_completed',
+          module: 'auth',
+          userId,
+        });
+      }
 
       return res.json({ profile: formatProfile(updated, req.authUser?.emailVerified) });
     }
@@ -455,26 +507,24 @@ router.post('/onboarding', requireAuth, async (req: AuthRequest, res) => {
     const displayName = `${firstName} ${lastName}`.trim();
     const now = new Date();
 
-    const [updated] = await db
-      .update(profiles)
-      .set({
-        firstName,
-        lastName,
-        displayName,
-        username,
-        educationLevel,
-        course,
-        onboardingCompleted: true,
-        onboardingStep: 6,
-        updatedAt: now,
-      })
-      .where(eq(profiles.id, req.profile!.id))
-      .returning();
+    const updated = await saveProfilePatch(req.profile!, {
+      firstName,
+      lastName,
+      displayName,
+      username,
+      educationLevel,
+      course,
+      onboardingCompleted: true,
+      onboardingStep: 6,
+      updatedAt: now,
+    });
 
-    await db
-      .update(referrals)
-      .set({ onboardingCompletedAt: now })
-      .where(eq(referrals.referredUserId, req.profile!.id));
+    if (isDatabaseConfigured()) {
+      await db
+        .update(referrals)
+        .set({ onboardingCompletedAt: now })
+        .where(eq(referrals.referredUserId, req.profile!.id));
+    }
 
     res.json({ profile: formatProfile(updated, req.authUser?.emailVerified) });
   } catch (error) {
@@ -518,22 +568,18 @@ router.patch('/profile', requireAuth, async (req: AuthRequest, res) => {
       return res.status(400).json({ error: 'El nombre y apellidos no pueden quedar vacíos.' });
     }
 
-    const [updated] = await db
-      .update(profiles)
-      .set({
-        firstName,
-        lastName,
-        displayName,
-        bio,
-        educationLevel,
-        course,
-        avatarUrl,
-        preferredLocale,
-        featuredAchievementIds,
-        updatedAt: new Date(),
-      })
-      .where(eq(profiles.id, p.id))
-      .returning();
+    const updated = await saveProfilePatch(p, {
+      firstName,
+      lastName,
+      displayName,
+      bio,
+      educationLevel,
+      course,
+      avatarUrl,
+      preferredLocale,
+      featuredAchievementIds,
+      updatedAt: new Date(),
+    });
 
     res.json({ profile: formatProfile(updated, req.authUser?.emailVerified) });
   } catch (error) {
@@ -608,7 +654,11 @@ router.delete('/account', requireAuth, async (req: AuthRequest, res) => {
     const profileId = req.profile!.id;
     const uid = req.authUser!.uid;
 
-    await db.delete(profiles).where(eq(profiles.id, profileId));
+    if (!isDatabaseConfigured()) {
+      deleteMockProfileById(profileId);
+    } else {
+      await db.delete(profiles).where(eq(profiles.id, profileId));
+    }
     await deleteSupabaseUser(uid);
 
     res.json({ deleted: true });

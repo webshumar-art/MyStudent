@@ -1,5 +1,5 @@
 import { and, count, desc, eq, gte, inArray, lte, sql } from 'drizzle-orm';
-import { db } from '../db/index.ts';
+import { db, isDatabaseConfigured } from '../db/index.ts';
 import {
   achievements,
   adminLogs,
@@ -87,6 +87,7 @@ function getYesterdayDateKey(now = new Date()): string {
 let catalogsEnsured = false;
 
 export async function ensureStructuralCatalogs() {
+  if (!isDatabaseConfigured()) return;
   if (catalogsEnsured) return;
   try {
     const achievementDefs = [

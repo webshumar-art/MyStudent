@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { and, asc, count, desc, eq, gte, inArray, ne } from 'drizzle-orm';
+import { and, asc, count, desc, eq, gte, inArray, ne, or } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   calendarEvents,
@@ -12,6 +12,8 @@ import {
   missions,
   notifications,
   reminders,
+  studyRoomMembers,
+  studyRooms,
   studySessions,
   subjects,
   tasks,
@@ -21,6 +23,7 @@ import {
 import { requireAuth, requireOnboarded, type AuthRequest } from '../middleware/auth.ts';
 import { calculateLevelInfo, ensureStructuralCatalogs, getPeriodKeys } from '../services/gamification.ts';
 import { processDueRemindersForUser } from '../services/reminders.ts';
+import { isStudyRoomsSchemaReady } from '../services/studyRooms/studyRoomsSchema.ts';
 import { getStudyStatsForUser } from './study.ts';
 
 const router = Router();
@@ -152,6 +155,67 @@ router.get('/', requireAuth, requireOnboarded, async (req: AuthRequest, res) => 
       .from(conversationMembers)
       .where(eq(conversationMembers.userId, userId));
 
+    let studyRoomsPreview: Array<{
+      id: string;
+      name: string;
+      subjectLabel: string;
+      topic: string;
+      visibility: string;
+      activeMembersCount: number;
+    }> = [];
+    try {
+      if (await isStudyRoomsSchemaReady()) {
+        const myMembershipRows = await db
+          .select({ roomId: studyRoomMembers.roomId })
+          .from(studyRoomMembers)
+          .where(and(eq(studyRoomMembers.userId, userId), eq(studyRoomMembers.status, 'ACTIVE')));
+        const myRoomIds = myMembershipRows.map((r) => r.roomId);
+
+        const roomRows = await db
+          .select({
+            id: studyRooms.id,
+            name: studyRooms.name,
+            subjectLabel: studyRooms.subjectLabel,
+            topic: studyRooms.topic,
+            visibility: studyRooms.visibility,
+            lastActivityAt: studyRooms.lastActivityAt,
+          })
+          .from(studyRooms)
+          .where(
+            and(
+              eq(studyRooms.status, 'ACTIVE'),
+              myRoomIds.length > 0
+                ? or(eq(studyRooms.visibility, 'PUBLIC'), inArray(studyRooms.id, myRoomIds))
+                : eq(studyRooms.visibility, 'PUBLIC')
+            )
+          )
+          .orderBy(desc(studyRooms.lastActivityAt))
+          .limit(4);
+
+        if (roomRows.length > 0) {
+          const roomIds = roomRows.map((r) => r.id);
+          const counts = await db
+            .select({ roomId: studyRoomMembers.roomId, value: count() })
+            .from(studyRoomMembers)
+            .where(
+              and(inArray(studyRoomMembers.roomId, roomIds), eq(studyRoomMembers.status, 'ACTIVE'))
+            )
+            .groupBy(studyRoomMembers.roomId);
+          const countMap = new Map(counts.map((c) => [c.roomId, Number(c.value || 0)]));
+          studyRoomsPreview = roomRows.map((r) => ({
+            id: r.id,
+            name: r.name,
+            subjectLabel: r.subjectLabel,
+            topic: r.topic,
+            visibility: r.visibility,
+            activeMembersCount: countMap.get(r.id) || 0,
+          }));
+        }
+      }
+    } catch {
+      studyRoomsPreview = [];
+    }
+
     const openStudy = activeStudyRows[0] || null;
     const openStudyLiveSeconds = openStudy
       ? (openStudy.accumulatedSeconds || 0) +
@@ -201,6 +265,7 @@ router.get('/', requireAuth, requireOnboarded, async (req: AuthRequest, res) => 
       })),
       recentActivity: recentXp,
       missions: formattedMissions.slice(0, 4),
+      studyRoomsPreview,
     });
   } catch (error) {
     console.error('Dashboard error:', error);

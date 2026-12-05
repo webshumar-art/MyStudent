@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   CheckCircle2,
   Flag,
   Loader2,
@@ -7,11 +8,13 @@ import {
   Paperclip,
   Pin,
   Presentation,
+  RefreshCw,
   Reply,
   Send,
   ShieldCheck,
   SmilePlus,
   Sparkles,
+  Square,
   Trash2,
   X,
 } from 'lucide-react';
@@ -19,6 +22,7 @@ import { apiFetch, getAuthHeaders } from '../../lib/api.ts';
 import { useToast } from '../../contexts/ToastContext.tsx';
 import { Avatar } from '../../components/ui/Avatar.tsx';
 import { RichMathProse } from '../ai/AIPizarra.tsx';
+import { playUiSfx } from '../../services/sfx.ts';
 import type {
   StudyRoomAIMessageItem,
   StudyRoomMaterialItem,
@@ -52,6 +56,8 @@ interface StudyRoomChatTabsProps {
   onAiWhiteboardWritten: () => void;
   onRoomChallengesOrTasksCreated: () => void;
   forcedAiIntentRequest?: { intent: AIIntent; nonce: number } | null;
+  peerAiStatus?: { status: string; detail?: string; requesterName?: string } | null;
+  peerAiStreamingText?: string;
 }
 
 export function StudyRoomChatTabs({
@@ -77,6 +83,8 @@ export function StudyRoomChatTabs({
   onAiWhiteboardWritten,
   onRoomChallengesOrTasksCreated,
   forcedAiIntentRequest,
+  peerAiStatus,
+  peerAiStreamingText,
 }: StudyRoomChatTabsProps) {
   const { showToast } = useToast();
 
@@ -92,12 +100,21 @@ export function StudyRoomChatTabs({
   const [aiIntent, setAiIntent] = useState<AIIntent>('TUTOR');
   const [selectedMaterialIds, setSelectedMaterialIds] = useState<string[]>([]);
   const [aiStreaming, setAiStreaming] = useState(false);
+  const [aiStatusLabel, setAiStatusLabel] = useState('MyStudent AI está preparando la respuesta…');
+  const [streamingUserPrompt, setStreamingUserPrompt] = useState('');
   const [streamingText, setStreamingText] = useState('');
+  const [aiError, setAiError] = useState<{
+    message: string;
+    cycleRenewsAt?: string;
+    retryPrompt: string;
+  } | null>(null);
   const [committedProposals, setCommittedProposals] = useState<Record<string, boolean>>({});
   const [committingProposalKey, setCommittingProposalKey] = useState<string | null>(null);
 
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const aiEndRef = useRef<HTMLDivElement | null>(null);
+  const aiAbortRef = useRef<AbortController | null>(null);
+  const aiJobIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (forcedAiIntentRequest) {
@@ -192,32 +209,56 @@ export function StudyRoomChatTabs({
     }
   };
 
-  const sendGroupAiPrompt = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = aiPrompt.trim();
+  const executeGroupAiPrompt = async (submittedPrompt: string) => {
+    const trimmed = submittedPrompt.trim();
     if (!trimmed || aiStreaming) return;
 
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
+    aiJobIdRef.current = null;
+    const idempotencyKey =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `room-ai-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+    setAiError(null);
     setAiStreaming(true);
+    setAiStatusLabel('Validando consulta grupal…');
+    setStreamingUserPrompt(trimmed);
     setStreamingText('');
-    const submittedPrompt = trimmed;
     setAiPrompt('');
+
+    let receivedAnyDelta = false;
+    let whiteboardUpdated = false;
 
     try {
       const headers = await getAuthHeaders(true);
       const res = await fetch(`/api/study-rooms/${roomId}/ai/stream`, {
         method: 'POST',
         headers,
+        signal: controller.signal,
         body: JSON.stringify({
-          prompt: submittedPrompt,
+          message: trimmed,
+          prompt: trimmed,
+          mode: aiIntent,
           intent: aiIntent,
+          materialIds: selectedMaterialIds,
           selectedMaterialIds,
+          idempotencyKey,
           includeRoomContext: true,
         }),
       });
 
       if (!res.ok || !res.body) {
-        const errBody = await res.json().catch(() => ({}));
-        throw new Error(errBody.error || 'Error al consultar a MyStudent AI grupal.');
+        const errBody = (await res.json().catch(() => ({}))) as {
+          error?: string;
+          cycleRenewsAt?: string;
+        };
+        const err = new Error(errBody.error || 'Error al consultar a MyStudent AI grupal.') as Error & {
+          cycleRenewsAt?: string;
+        };
+        err.cycleRenewsAt = errBody.cycleRenewsAt;
+        throw err;
       }
 
       const reader = res.body.getReader();
@@ -225,60 +266,148 @@ export function StudyRoomChatTabs({
       let buffer = '';
       let streamDone = false;
 
+      const processSseFrame = async (rawEvent: string) => {
+        const lines = rawEvent.split(/\r?\n/);
+        let eventType = 'message';
+        let dataStr = '';
+        for (const l of lines) {
+          if (l.startsWith('event:')) {
+            eventType = l.slice(6).trim();
+          } else if (l.startsWith('data:')) {
+            dataStr += l.slice(5).trimStart();
+          }
+        }
+        if (!dataStr) {
+          dataStr = lines.filter((l) => l.trim().startsWith('{') || l.trim().startsWith('[')).join('\n');
+        }
+        if (!dataStr) return;
+
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(dataStr) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+
+        const evType =
+          eventType !== 'message'
+            ? eventType
+            : String(
+                parsed.type ||
+                  (parsed.delta !== undefined ? 'delta' : parsed.status !== undefined ? 'status' : parsed.error !== undefined ? 'error' : 'done')
+              );
+        if (evType === 'status') {
+          const st = String(parsed.status || '');
+          if (typeof parsed.jobId === 'string' && parsed.jobId) {
+            aiJobIdRef.current = parsed.jobId;
+          }
+          if (st === 'QUEUED') {
+            setAiStatusLabel('En cola de sala, procesando enseguida…');
+          } else if (st === 'RECOVERING') {
+            setAiStatusLabel('Cambiando automáticamente al proveedor de respaldo…');
+          } else if (st === 'PROCESSING') {
+            setAiStatusLabel('MyStudent AI está respondiendo…');
+          } else if (parsed.detail) {
+            setAiStatusLabel(String(parsed.detail));
+          }
+        } else if (evType === 'meta') {
+          if (typeof parsed.jobId === 'string' && parsed.jobId) {
+            aiJobIdRef.current = parsed.jobId;
+          }
+          setAiStatusLabel('MyStudent AI está respondiendo…');
+        } else if (evType === 'delta' && typeof parsed.delta === 'string' && parsed.delta) {
+          receivedAnyDelta = true;
+          setStreamingText((prev) => prev + String(parsed.delta));
+        } else if (evType === 'whiteboard' || evType === 'whiteboard_delta') {
+          whiteboardUpdated = true;
+          setStreamingText((prev) => prev || 'Actualizando pizarra grupal con bloques estructurados…');
+        } else if (evType === 'error') {
+          const err = new Error(
+            String(parsed.error || 'Error durante la respuesta de MyStudent AI.')
+          ) as Error & { cycleRenewsAt?: string };
+          if (typeof parsed.cycleRenewsAt === 'string') {
+            err.cycleRenewsAt = parsed.cycleRenewsAt;
+          }
+          throw err;
+        } else if (evType === 'done') {
+          streamDone = true;
+          if (parsed.whiteboard || whiteboardUpdated) {
+            onAiWhiteboardWritten();
+            playUiSfx('whiteboardOpen');
+            showToast('Pizarra grupal actualizada por MyStudent AI.', 'success');
+          } else {
+            playUiSfx('aiReady');
+          }
+          const refreshed = await apiFetch<{ messages: StudyRoomAIMessageItem[] }>(
+            `/api/study-rooms/${roomId}/ai/messages`
+          );
+          for (const m of refreshed.messages || []) {
+            onAiMessageAppended(m);
+          }
+        }
+      };
+
       while (!streamDone) {
         const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const events = buffer.split('\n\n');
-        buffer = events.pop() || '';
-
-        for (const rawEvent of events) {
-          const line = rawEvent
-            .split('\n')
-            .find((l) => l.startsWith('data:'));
-          if (!line) continue;
-          const jsonStr = line.replace(/^data:\s*/, '').trim();
-          if (!jsonStr) continue;
-          try {
-            const parsed = JSON.parse(jsonStr) as {
-              type?: string;
-              delta?: string;
-              message?: StudyRoomAIMessageItem;
-              whiteboard?: unknown;
-              error?: string;
-            };
-            if (parsed.type === 'delta' && parsed.delta) {
-              setStreamingText((prev) => prev + parsed.delta);
-            } else if (parsed.type === 'whiteboard_delta') {
-              setStreamingText('Generando bloques en la pizarra grupal…');
-            } else if (parsed.type === 'error') {
-              throw new Error(parsed.error || 'Error durante la respuesta IA.');
-            } else if (parsed.type === 'done') {
-              streamDone = true;
-              if (parsed.whiteboard) {
-                onAiWhiteboardWritten();
-                showToast('Pizarra grupal actualizada por MyStudent AI.', 'success');
-              }
-              // Refresh persisted messages cleanly from backend
-              const refreshed = await apiFetch<{ messages: StudyRoomAIMessageItem[] }>(
-                `/api/study-rooms/${roomId}/ai/messages`
-              );
-              for (const m of refreshed.messages) {
-                onAiMessageAppended(m);
-              }
-            }
-          } catch (innerErr) {
-            if (innerErr instanceof Error && innerErr.message && !innerErr.message.includes('JSON')) {
-              throw innerErr;
-            }
+        if (done) {
+          if (buffer.trim()) {
+            await processSseFrame(buffer);
+            buffer = '';
           }
+          break;
+        }
+        buffer += decoder.decode(value, { stream: true });
+        const events = buffer.split(/\r?\n\r?\n/);
+        buffer = events.pop() || '';
+        for (const rawEvent of events) {
+          await processSseFrame(rawEvent);
+        }
+      }
+
+      if (!streamDone && !controller.signal.aborted) {
+        const refreshed = await apiFetch<{ messages: StudyRoomAIMessageItem[] }>(
+          `/api/study-rooms/${roomId}/ai/messages`
+        );
+        for (const m of refreshed.messages || []) {
+          onAiMessageAppended(m);
         }
       }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Error con MyStudent AI.', 'error');
+      const aborted = err instanceof DOMException && err.name === 'AbortError';
+      if (aborted) {
+        showToast('Generación detenida.', 'info');
+      } else {
+        const errObj = err as Error & { cycleRenewsAt?: string };
+        const msg = errObj?.message || 'Error con MyStudent AI.';
+        if (!receivedAnyDelta) {
+          setAiPrompt((cur) => cur || trimmed);
+        }
+        setAiError({
+          message: msg,
+          cycleRenewsAt: errObj?.cycleRenewsAt,
+          retryPrompt: trimmed,
+        });
+        showToast(msg, 'error');
+      }
     } finally {
+      aiAbortRef.current = null;
+      aiJobIdRef.current = null;
       setAiStreaming(false);
+      setStreamingUserPrompt('');
       setStreamingText('');
+    }
+  };
+
+  const sendGroupAiPrompt = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await executeGroupAiPrompt(aiPrompt);
+  };
+
+  const cancelGroupAiPrompt = () => {
+    aiAbortRef.current?.abort();
+    const jobId = aiJobIdRef.current;
+    if (jobId) {
+      void apiFetch(`/api/ai/jobs/${jobId}/cancel`, { method: 'POST' }).catch(() => {});
     }
   };
 
@@ -623,10 +752,11 @@ export function StudyRoomChatTabs({
             ) : (
               aiMessages.map((msg) => {
                 const payload = msg.structuredPayload || null;
-                const payloadType = payload ? String(payload.type || '') : '';
+                const payloadType = payload ? String(payload.type || payload.kind || '') : '';
+                const rawChallengeProposal = payload?.proposal || payload?.draft;
                 const chalProposal =
-                  payloadType === 'CHALLENGE_PROPOSAL' && payload?.proposal
-                    ? (payload.proposal as Record<string, unknown>)
+                  payloadType === 'CHALLENGE_PROPOSAL' && rawChallengeProposal && typeof rawChallengeProposal === 'object'
+                    ? (rawChallengeProposal as Record<string, unknown>)
                     : null;
                 const tasksProposal =
                   payloadType === 'TASKS_PROPOSAL' && Array.isArray(payload?.tasks)
@@ -734,12 +864,80 @@ export function StudyRoomChatTabs({
             )}
 
             {aiStreaming && (
-              <div className="rounded-2xl p-3 text-xs bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200/70 dark:border-blue-800/40 mr-2 space-y-1.5">
+              <>
+                {streamingUserPrompt && !aiMessages.some((m) => m.role === 'user' && m.content === streamingUserPrompt) && (
+                  <div className="rounded-2xl p-3 text-xs bg-slate-100/90 dark:bg-slate-800/80 ml-4">
+                    <p className="text-slate-800 dark:text-slate-100 whitespace-pre-wrap">{streamingUserPrompt}</p>
+                  </div>
+                )}
+                <div className="rounded-2xl p-3 text-xs bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200/70 dark:border-blue-800/40 mr-2 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-blue-700 dark:text-blue-300">
+                    <span className="flex items-center gap-1.5">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>{aiStatusLabel}</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={cancelGroupAiPrompt}
+                      className="inline-flex items-center gap-1 rounded-lg bg-white/80 dark:bg-slate-900 px-2 py-0.5 text-[10px] font-semibold text-slate-600 dark:text-slate-300 hover:text-red-600"
+                    >
+                      <Square className="w-2.5 h-2.5 fill-current" />
+                      <span>Detener</span>
+                    </button>
+                  </div>
+                  {streamingText && <RichMathProse text={streamingText} className="text-xs" />}
+                </div>
+              </>
+            )}
+
+            {!aiStreaming && (peerAiStatus || peerAiStreamingText) && (
+              <div className="rounded-2xl p-3 text-xs bg-blue-50/50 dark:bg-blue-950/25 border border-blue-200/60 dark:border-blue-800/40 mr-2 space-y-1.5">
                 <div className="flex items-center gap-1.5 text-[11px] font-semibold text-blue-700 dark:text-blue-300">
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  <span>MyStudent AI está respondiendo…</span>
+                  <span>
+                    {peerAiStatus?.requesterName
+                      ? `MyStudent AI respondiendo a ${peerAiStatus.requesterName}…`
+                      : 'MyStudent AI está respondiendo al grupo…'}
+                  </span>
                 </div>
-                {streamingText && <RichMathProse text={streamingText} className="text-xs" />}
+                {peerAiStreamingText && <RichMathProse text={peerAiStreamingText} className="text-xs" />}
+              </div>
+            )}
+
+            {aiError && !aiStreaming && (
+              <div className="rounded-2xl border border-red-200 dark:border-red-900/60 bg-red-50/80 dark:bg-red-950/30 p-3 text-xs text-red-800 dark:text-red-200 space-y-2">
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+                  <div className="space-y-1 flex-1">
+                    <p className="font-semibold">{aiError.message}</p>
+                    {aiError.cycleRenewsAt && (
+                      <p className="text-[11px] text-red-700/80 dark:text-red-300/80">
+                        Renovación del ciclo:{' '}
+                        {new Date(aiError.cycleRenewsAt).toLocaleDateString('es-ES', {
+                          day: 'numeric',
+                          month: 'long',
+                        })}
+                      </p>
+                    )}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void executeGroupAiPrompt(aiError.retryPrompt)}
+                    className="inline-flex items-center gap-1 rounded-lg bg-white dark:bg-slate-900 border border-red-200 dark:border-red-800 px-2.5 py-1 text-[11px] font-semibold text-red-700 dark:text-red-300 hover:bg-red-50"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    <span>Reintentar</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAiError(null)}
+                    className="text-[11px] text-slate-500 hover:underline"
+                  >
+                    Cerrar
+                  </button>
+                </div>
               </div>
             )}
 

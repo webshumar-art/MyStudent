@@ -24,13 +24,17 @@ import { NotificationPreferencesPanel } from '../notifications/NotificationPrefe
 const EDUCATION_LEVELS = ['ESO', 'Bachillerato', 'Formación Profesional', 'Universidad', 'Otro'];
 
 export function ProfileSettingsModal({
-  open,
-  onClose,
+  open = true,
+  onClose = () => {},
   initialTab = 'profile',
+  embedded = false,
+  hideTabs = false,
 }: {
-  open: boolean;
-  onClose: () => void;
+  open?: boolean;
+  onClose?: () => void;
   initialTab?: 'profile' | 'notifications' | 'privacy';
+  embedded?: boolean;
+  hideTabs?: boolean;
 }) {
   const { profile, refreshProfile, logout } = useAuth();
   const { showToast } = useToast();
@@ -70,9 +74,17 @@ export function ProfileSettingsModal({
   const [requestingGracePeriod, setRequestingGracePeriod] = useState(false);
 
   useEffect(() => {
-    if (open) {
+    if (open || embedded) {
       setTab(initialTab);
       if (profile) {
+        setFirstName(profile.firstName || '');
+        setLastName(profile.lastName || '');
+        setDisplayName(profile.displayName || '');
+        setBio(profile.bio || '');
+        setEducationLevel(profile.educationLevel || 'ESO');
+        setCourse(profile.course || '');
+        setAvatarUrl(profile.avatarUrl || null);
+        setPreferredLocale(profile.preferredLocale || 'es');
         setBirthDate(profile.birthDate || '');
         setSchoolName(profile.schoolName || '');
         setShowBioPublicly(profile.privacySettings?.showBioPublicly ?? true);
@@ -81,7 +93,7 @@ export function ProfileSettingsModal({
         setAllowDirectMessagesFrom(profile.privacySettings?.allowDirectMessagesFrom || 'EVERYONE');
       }
     }
-  }, [open, initialTab, profile]);
+  }, [open, embedded, initialTab, profile]);
 
   if (!profile) return null;
 
@@ -239,51 +251,48 @@ export function ProfileSettingsModal({
     }
   };
 
-  return (
-    <Modal
-      open={open}
-      onClose={onClose}
-      title="Configuración de cuenta"
-      subtitle={`@${profile.username} · ${profile.role}`}
-    >
-      <div className="mb-4 flex items-center gap-1 rounded-xl bg-slate-100 dark:bg-slate-800/80 p-1">
-        <button
-          type="button"
-          onClick={() => setTab('profile')}
-          className={`flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-            tab === 'profile'
-              ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
-              : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-          }`}
-        >
-          <User className="w-3.5 h-3.5" />
-          <span>Perfil y datos</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab('notifications')}
-          className={`flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-            tab === 'notifications'
-              ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
-              : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-          }`}
-        >
-          <Bell className="w-3.5 h-3.5" />
-          <span>Notificaciones</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab('privacy')}
-          className={`flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-            tab === 'privacy'
-              ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
-              : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-          }`}
-        >
-          <ShieldCheck className="w-3.5 h-3.5" />
-          <span>Privacidad</span>
-        </button>
-      </div>
+  const bodyContent = (
+    <>
+      {!hideTabs && (
+        <div className="mb-4 flex items-center gap-1 rounded-xl bg-slate-100 dark:bg-slate-800/80 p-1">
+          <button
+            type="button"
+            onClick={() => setTab('profile')}
+            className={`flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+              tab === 'profile'
+                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            <User className="w-3.5 h-3.5" />
+            <span>Perfil y datos</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('notifications')}
+            className={`flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+              tab === 'notifications'
+                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            <Bell className="w-3.5 h-3.5" />
+            <span>Notificaciones</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('privacy')}
+            className={`flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+              tab === 'privacy'
+                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            <ShieldCheck className="w-3.5 h-3.5" />
+            <span>Privacidad</span>
+          </button>
+        </div>
+      )}
 
       {tab === 'notifications' ? (
         <NotificationPreferencesPanel />
@@ -599,13 +608,15 @@ export function ProfileSettingsModal({
         </div>
 
         <div className="flex justify-end gap-2 pt-2">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-300"
-          >
-            Cancelar
-          </button>
+          {!embedded && (
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-300"
+            >
+              Cancelar
+            </button>
+          )}
           <button
             type="submit"
             disabled={saving}
@@ -669,6 +680,21 @@ export function ProfileSettingsModal({
       </div>
         </>
       )}
+    </>
+  );
+
+  if (embedded) {
+    return <div className="glass-panel rounded-2xl p-5 sm:p-6">{bodyContent}</div>;
+  }
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title="Configuración de cuenta"
+      subtitle={`@${profile.username} · ${profile.role}`}
+    >
+      {bodyContent}
     </Modal>
   );
 }

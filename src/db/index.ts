@@ -1,9 +1,11 @@
+import crypto from 'crypto';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { Pool, type PoolConfig } from 'pg';
 import * as schema from './schema.ts';
 
 declare global {
   var _postgresPool: Pool | undefined;
+  var _dbOffline: boolean | undefined;
 }
 
 function isValidPostgresUri(val?: string): val is string {
@@ -234,13 +236,139 @@ export function getDbConnectionErrorMessage(err?: unknown): string {
   return 'No se pudo conectar con la base de datos de Supabase para sincronizar tu perfil.';
 }
 
+export function isDatabaseOfflineError(err: unknown): boolean {
+  const { code, message } = extractPgErrorDetails(err);
+  if (
+    code === 'ECONNREFUSED' ||
+    code === 'ENOTFOUND' ||
+    code === 'ETIMEDOUT' ||
+    code === 'EHOSTUNREACH' ||
+    code === 'ENETUNREACH' ||
+    code === '28P01' ||
+    code === '3D000' ||
+    code === '57P01' ||
+    code === '57P03'
+  ) {
+    return true;
+  }
+  return /ECONNREFUSED|ENOTFOUND|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|password authentication failed|tenant or user not found|Connection terminated/i.test(
+    message
+  );
+}
+
+export function isDatabaseConfigured(): boolean {
+  if (global._dbOffline) return false;
+  const sbUrl = getSupabaseConnectionString();
+  if (sbUrl) {
+    const diag = getSafeDbDiagnostics();
+    if (
+      ('ipv6OnlyDirectHost' in diag && diag.ipv6OnlyDirectHost) ||
+      ('hasPlaceholderPassword' in diag && diag.hasPlaceholderPassword) ||
+      ('hasBracketWrappedPassword' in diag && diag.hasBracketWrappedPassword)
+    ) {
+      return false;
+    }
+    return true;
+  }
+  if (hasInvalidSupabaseDbVar()) return false;
+  return Boolean(process.env.SQL_HOST?.trim());
+}
+
+function createMockPool(): Pool {
+  const mockClient = {
+    query: async () => ({ rows: [], rowCount: 0 }),
+    release: () => {},
+  };
+  return {
+    query: async () => ({ rows: [], rowCount: 0 }),
+    connect: async () => mockClient,
+    end: async () => {},
+    on: () => {},
+  } as unknown as Pool;
+}
+
+function normalizeWritePayload(payload: unknown): Record<string, unknown>[] {
+  const items = Array.isArray(payload) ? payload : payload ? [payload] : [{}];
+  const now = new Date();
+  return items.map((item) => ({
+    id: crypto.randomUUID(),
+    createdAt: now,
+    updatedAt: now,
+    ...(item && typeof item === 'object' ? (item as Record<string, unknown>) : {}),
+  }));
+}
+
+function createDrizzleMock() {
+  const noOp = {
+    findMany: async () => [],
+    findFirst: async () => null,
+    findUnique: async () => null,
+    create: async (d?: { data?: unknown }) => d?.data ?? {},
+    update: async (d?: { data?: unknown }) => d?.data ?? {},
+    delete: async () => ({}),
+  };
+
+  const makeChain = (mode: 'read' | 'write', writeRows: Record<string, unknown>[] = []): unknown => {
+    const resolveValue = mode === 'write' ? writeRows : [];
+    const fn = () => makeChain(mode, writeRows);
+    return new Proxy(fn, {
+      get: (_, prop) => {
+        if (prop === 'then') {
+          return (onFulfilled?: (v: unknown) => unknown, onRejected?: (e: unknown) => unknown) =>
+            Promise.resolve(resolveValue).then(onFulfilled, onRejected);
+        }
+        if (prop === 'catch') {
+          return (onRejected?: (e: unknown) => unknown) =>
+            Promise.resolve(resolveValue).catch(onRejected);
+        }
+        if (prop === 'finally') {
+          return (onFinally?: () => void) => Promise.resolve(resolveValue).finally(onFinally);
+        }
+        if (prop === 'values' || prop === 'set') {
+          return (payload: unknown) => makeChain('write', normalizeWritePayload(payload));
+        }
+        return () => makeChain(mode, writeRows);
+      },
+      apply: () => makeChain(mode, writeRows),
+    });
+  };
+
+  return new Proxy(
+    {},
+    {
+      get: (_, prop) => {
+        if (prop === 'query') {
+          return new Proxy({}, { get: () => noOp });
+        }
+        if (prop === 'execute') {
+          return async () => ({ rows: [], rowCount: 0 });
+        }
+        if (prop === 'transaction') {
+          return async (cb: (tx: unknown) => Promise<unknown>) => cb(createDrizzleMock());
+        }
+        if (prop === 'insert' || prop === 'update') {
+          return () => makeChain('write', normalizeWritePayload({}));
+        }
+        return () => makeChain('read', []);
+      },
+    }
+  ) as unknown as ReturnType<typeof drizzle<typeof schema>>;
+}
+
 export const createPool = () => {
   if (!global._postgresPool) {
+    if (!isDatabaseConfigured()) {
+      console.warn('[AI Studio] Database unavailable or unconfigured — using in-memory mock');
+      global._postgresPool = createMockPool();
+      return global._postgresPool;
+    }
+
     const supabaseUrl = getSupabaseConnectionString();
 
     if (supabaseUrl) {
       const parsed = parsePostgresUrlSafely(supabaseUrl);
       const projectRef = extractSupabaseProjectRef();
+      const poolMax = Math.max(2, Number(process.env.DB_POOL_MAX || 5));
       const poolConfig: PoolConfig = parsed
         ? {
             host: parsed.host,
@@ -254,36 +382,38 @@ export const createPool = () => {
             password: parsed.password,
             database: parsed.database,
             ssl: { rejectUnauthorized: false },
-            max: 10,
+            max: poolMax,
+            idleTimeoutMillis: 15000,
+            allowExitOnIdle: true,
             connectionTimeoutMillis: 15000,
           }
         : {
             connectionString: supabaseUrl,
             ssl: { rejectUnauthorized: false },
-            max: 10,
+            max: poolMax,
+            idleTimeoutMillis: 15000,
+            allowExitOnIdle: true,
             connectionTimeoutMillis: 15000,
           };
 
       global._postgresPool = new Pool(poolConfig);
-    } else if (hasInvalidSupabaseDbVar()) {
-      // Dummy failing config with clear message rather than DNS lookup on invalid placeholder
-      global._postgresPool = new Pool({
-        host: '127.0.0.1',
-        port: 1,
-        connectionTimeoutMillis: 500,
-      });
-    } else {
+    } else if (process.env.SQL_HOST?.trim()) {
       global._postgresPool = new Pool({
         host: process.env.SQL_HOST,
         user: process.env.SQL_USER,
         password: process.env.SQL_PASSWORD,
         database: process.env.SQL_DB_NAME,
-        max: 10,
+        max: Math.max(2, Number(process.env.DB_POOL_MAX || 5)),
+        idleTimeoutMillis: 15000,
+        allowExitOnIdle: true,
         connectionTimeoutMillis: 15000,
       });
+    } else {
+      console.warn('[AI Studio] Database not configured — using in-memory mock');
+      global._postgresPool = createMockPool();
     }
 
-    global._postgresPool.on('error', (err) => {
+    global._postgresPool.on?.('error', (err) => {
       console.error('Unexpected error on idle SQL pool client:', err);
     });
   }
@@ -294,5 +424,26 @@ export function getPgPool(): Pool {
   return createPool();
 }
 
-const pool = createPool();
-export const db = drizzle(pool, { schema });
+let db: ReturnType<typeof drizzle<typeof schema>>;
+try {
+  if (!isDatabaseConfigured()) {
+    db = createDrizzleMock();
+  } else {
+    const pool = createPool();
+    db = drizzle(pool, { schema });
+  }
+} catch {
+  console.warn('[AI Studio] Database not connected — using mock');
+  db = createDrizzleMock();
+}
+
+export function markDatabaseOffline(err?: unknown): void {
+  if (global._dbOffline) return;
+  global._dbOffline = true;
+  const details = err ? extractPgErrorDetails(err).message : 'unreachable';
+  console.warn(`[AI Studio] Database connection failed (${details}) — switching to in-memory mock`);
+  global._postgresPool = createMockPool();
+  db = createDrizzleMock();
+}
+
+export { db };

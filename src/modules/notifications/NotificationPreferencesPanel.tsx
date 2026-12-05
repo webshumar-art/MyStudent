@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Laptop,
   Mail,
+  MoonStar,
   Send,
   Shield,
   Trash2,
@@ -89,6 +90,37 @@ export function NotificationPreferencesPanel() {
       setPrefs(res.preferences);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'No se pudo actualizar la preferencia.', 'error');
+    } finally {
+      setSavingKey(null);
+    }
+  };
+
+  const updateQuietHours = async (start: string | null, end: string | null) => {
+    if (!prefs) return;
+    setSavingKey('quietHours');
+    try {
+      const timezone =
+        typeof Intl !== 'undefined'
+          ? Intl.DateTimeFormat().resolvedOptions().timeZone || prefs.timezone || 'Europe/Madrid'
+          : 'Europe/Madrid';
+      const res = await apiFetch<{ preferences: NotificationPreferencesData }>(
+        '/api/notifications/preferences',
+        {
+          method: 'PUT',
+          body: JSON.stringify({
+            quietHoursStart: start,
+            quietHoursEnd: end,
+            timezone,
+          }),
+        }
+      );
+      setPrefs(res.preferences);
+      showToast(
+        start && end ? `Horario de silencio guardado (${start} – ${end}).` : 'Horario de silencio desactivado.',
+        'success'
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'No se pudo guardar el horario.', 'error');
     } finally {
       setSavingKey(null);
     }
@@ -179,6 +211,11 @@ export function NotificationPreferencesPanel() {
       key: 'challenges',
       title: 'Retos y progreso',
       description: 'Invitaciones a retos de estudio y avisos de metas completadas.',
+    },
+    {
+      key: 'roomActivity',
+      title: 'Salas de estudio (Study Rooms)',
+      description: 'Invitaciones, actividad relevante y avisos dentro de tus salas colaborativas.',
     },
     {
       key: 'securityAlerts',
@@ -344,6 +381,66 @@ export function NotificationPreferencesPanel() {
             </label>
           );
         })}
+      </section>
+
+      {/* Quiet Hours */}
+      <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <MoonStar className="w-4 h-4 text-blue-600 mt-0.5 shrink-0" />
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                Horario de silencio (No molestar)
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Durante esta franja no enviaremos avisos push no urgentes (las alertas de seguridad siguen activas).
+              </p>
+            </div>
+          </div>
+          {(prefs.quietHoursStart || prefs.quietHoursEnd) && (
+            <button
+              type="button"
+              disabled={savingKey === 'quietHours'}
+              onClick={() => void updateQuietHours(null, null)}
+              className="text-xs font-medium text-slate-500 hover:text-red-600"
+            >
+              Desactivar
+            </button>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+          <label className="space-y-1 text-xs">
+            <span className="font-medium text-slate-600 dark:text-slate-300">Desde</span>
+            <input
+              type="time"
+              value={prefs.quietHoursStart || ''}
+              disabled={savingKey === 'quietHours'}
+              onChange={(e) =>
+                void updateQuietHours(
+                  e.target.value || null,
+                  prefs.quietHoursEnd || '07:30'
+                )
+              }
+              className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950 px-3 py-2 text-xs tabular-nums"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="font-medium text-slate-600 dark:text-slate-300">Hasta</span>
+            <input
+              type="time"
+              value={prefs.quietHoursEnd || ''}
+              disabled={savingKey === 'quietHours'}
+              onChange={(e) =>
+                void updateQuietHours(
+                  prefs.quietHoursStart || '23:00',
+                  e.target.value || null
+                )
+              }
+              className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950 px-3 py-2 text-xs tabular-nums"
+            />
+          </label>
+        </div>
       </section>
 
       {/* Connected Devices */}

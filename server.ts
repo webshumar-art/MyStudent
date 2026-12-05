@@ -24,9 +24,18 @@ import legalRoutes from './src/routes/legal.ts';
 import aiRoutes from './src/routes/ai.ts';
 import billingRoutes, { stripeWebhookExpressHandler } from './src/routes/billing.ts';
 import studyRoomsRoutes from './src/routes/studyRooms.ts';
+import audioRoutes from './src/routes/audio.ts';
+import { ensureAudioCatalogSeeded } from './src/services/audio/catalogSeed.ts';
 import { attachWebSocketServer } from './src/services/realtime.ts';
 import { ensureAcademyAndLegalCatalogs } from './src/services/academy-legal-seed.ts';
-import { db, getDatabaseProvider, getSafeDbDiagnostics } from './src/db/index.ts';
+import {
+  db,
+  getDatabaseProvider,
+  getSafeDbDiagnostics,
+  isDatabaseConfigured,
+  isDatabaseOfflineError,
+  markDatabaseOffline,
+} from './src/db/index.ts';
 import { platformSettings } from './src/db/schema.ts';
 import { getPublicSupabaseConfig } from './src/services/supabase-admin.ts';
 import { runSupabaseMigrations, type MigrationRunStatus } from './src/services/migrations.ts';
@@ -34,6 +43,7 @@ import { getPushServiceStatus } from './src/services/push.ts';
 import { getEmailServiceStatus } from './src/services/email.ts';
 import { recordSystemIncident } from './src/services/audit.ts';
 import { cleanupExpiredTempDocuments } from './src/services/ai/AIFileProcessor.ts';
+import { recoverStaleJobs } from './src/services/ai/AIQueueService.ts';
 
 dotenv.config();
 
@@ -133,6 +143,7 @@ app.use('/api/legal', legalRoutes);
 app.use('/api/ai', aiRoutes);
 app.use('/api/billing', billingRoutes);
 app.use('/api/study-rooms', studyRoomsRoutes);
+app.use('/api/audio', audioRoutes);
 
 app.get('/_vercel/speed-insights/script.js', (_req, res) => {
   res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
@@ -153,14 +164,27 @@ app.use('/api', (_req, res) => {
 });
 
 // Express unhandled API error catcher -> persisted sanitized incident
-app.use((err: Error, req: Request, res: Response, _next: NextFunction) => {
+app.use((err: Error & { code?: string }, req: Request, res: Response, _next: NextFunction) => {
+  if (isDatabaseOfflineError(err)) {
+    markDatabaseOffline(err);
+    console.warn('[AI Studio] Database offline — returning fallback response');
+    if (!res.headersSent) {
+      if (req.method === 'GET') {
+        return res.json(req.path.endsWith('s') || req.path.endsWith('s/') ? [] : {});
+      }
+      return res.status(503).json({ error: 'Service temporarily unavailable (database offline)' });
+    }
+    return;
+  }
   console.error('Unhandled Express error:', err);
-  void recordSystemIncident({
-    source: 'API',
-    severity: 'ERROR',
-    title: `Error no controlado en ${req.method} ${req.path}`,
-    details: err?.stack || err?.message || 'Unknown error',
-  });
+  if (isDatabaseConfigured()) {
+    void recordSystemIncident({
+      source: 'API',
+      severity: 'ERROR',
+      title: `Error no controlado en ${req.method} ${req.path}`,
+      details: err?.stack || err?.message || 'Unknown error',
+    });
+  }
   if (!res.headersSent) {
     res.status(500).json({ error: 'Error interno del servidor.' });
   }
@@ -192,23 +216,32 @@ async function bootstrap() {
     console.log(`MyStudent server listening on http://0.0.0.0:${PORT}`);
   });
 
-  void runSupabaseMigrations().then((res) => {
-    lastMigrationStatus = res;
-    if (res.error) {
-      console.error('[Database] Migration error:', res.error);
-    } else {
-      console.log(
-        `[Database] Migrations ready (applied: ${res.applied.length}, skipped: ${res.skipped.length})`
-      );
-      void ensureAcademyAndLegalCatalogs();
-      void cleanupExpiredTempDocuments();
-    }
-  });
+  if (isDatabaseConfigured()) {
+    void runSupabaseMigrations().then((res) => {
+      lastMigrationStatus = res;
+      if (res.error) {
+        console.error('[Database] Migration error:', res.error);
+      } else {
+        console.log(
+          `[Database] Migrations ready (applied: ${res.applied.length}, skipped: ${res.skipped.length})`
+        );
+        void ensureAcademyAndLegalCatalogs();
+        void ensureAudioCatalogSeeded();
+        void cleanupExpiredTempDocuments();
+        void recoverStaleJobs(120);
+      }
+    });
 
-  // Periodic sweep for expired temporary AI documents (every 15 minutes)
-  setInterval(() => {
-    void cleanupExpiredTempDocuments();
-  }, 15 * 60_000).unref();
+    // Periodic sweep for expired temporary AI documents (every 15 minutes)
+    setInterval(() => {
+      void cleanupExpiredTempDocuments();
+    }, 15 * 60_000).unref();
+
+    // Periodic recovery for stale AI queue jobs & orphan credit reservations (every 60s)
+    setInterval(() => {
+      void recoverStaleJobs(120);
+    }, 60_000).unref();
+  }
 }
 
 bootstrap();

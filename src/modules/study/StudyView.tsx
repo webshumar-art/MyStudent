@@ -8,6 +8,7 @@ import {
   Edit3,
   FileText,
   Filter,
+  Layers,
   Loader2,
   MessageSquare,
   Paperclip,
@@ -29,6 +30,7 @@ import { EmptyState } from '../../components/ui/EmptyState.tsx';
 import { LoadingState } from '../../components/ui/LoadingState.tsx';
 import { Modal } from '../../components/ui/Modal.tsx';
 import { HomeworkCameraModal } from '../ai/HomeworkCameraModal.tsx';
+import { playUiSfx } from '../../services/sfx.ts';
 import type { StudySession, StudyStats, Subject } from '../../types/mystudent.ts';
 
 function formatClock(totalSeconds: number): string {
@@ -75,12 +77,11 @@ interface DailyLogItem {
   createdAt: string;
 }
 
-export function StudyView() {
+export function StudyView({ embedded = false }: { embedded?: boolean }) {
   const { refreshProfile } = useAuth();
   const { showToast } = useToast();
 
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState<'timer' | 'daily_log'>('timer');
 
   const [activeSession, setActiveSession] = useState<StudySession | null>(null);
   const [history, setHistory] = useState<StudySession[]>([]);
@@ -108,6 +109,7 @@ export function StudyView() {
   const [uploadingFiles, setUploadingFiles] = useState(false);
   const [analyzingPhotos, setAnalyzingPhotos] = useState(false);
   const [analyzeRetakeReason, setAnalyzeRetakeReason] = useState<string | null>(null);
+  const [analyzeUncertainParts, setAnalyzeUncertainParts] = useState<string[]>([]);
   const [submittingLog, setSubmittingLog] = useState(false);
   const [cameraOpen, setCameraOpen] = useState(false);
 
@@ -203,6 +205,10 @@ export function StudyView() {
         setServerSkewMs(Date.parse(res.session.serverTime) - Date.now());
       }
       setDescription('');
+      playUiSfx('toggle');
+      window.dispatchEvent(
+        new CustomEvent('mystudent:pomodoro-state', { detail: { state: 'STARTED' } })
+      );
       showToast('Sesión de estudio iniciada.', 'success');
     } catch (err) {
       showToast(
@@ -224,6 +230,10 @@ export function StudyView() {
         { method: 'POST' }
       );
       setActiveSession({ ...activeSession, ...res.session });
+      playUiSfx('toggle');
+      window.dispatchEvent(
+        new CustomEvent('mystudent:pomodoro-state', { detail: { state: 'PAUSED' } })
+      );
       showToast('Sesión pausada.', 'info');
     } catch {
       showToast('No se pudo pausar la sesión.', 'error');
@@ -244,6 +254,10 @@ export function StudyView() {
         setServerSkewMs(Date.parse(res.session.serverTime) - Date.now());
       }
       setActiveSession({ ...activeSession, ...res.session });
+      playUiSfx('toggle');
+      window.dispatchEvent(
+        new CustomEvent('mystudent:pomodoro-state', { detail: { state: 'RESUMED' } })
+      );
       showToast('Sesión reanudada.', 'success');
     } catch {
       showToast('No se pudo reanudar la sesión.', 'error');
@@ -264,6 +278,10 @@ export function StudyView() {
         body: JSON.stringify({}),
       });
       setActiveSession(null);
+      playUiSfx('pomodoroDone');
+      window.dispatchEvent(
+        new CustomEvent('mystudent:pomodoro-state', { detail: { state: 'FINISHED' } })
+      );
       if (res.reward?.xpAdded) {
         showToast(
           `Sesión finalizada (${formatDurationHuman(res.session.durationSeconds)}) · +${res.reward.xpAdded} XP`,
@@ -337,6 +355,7 @@ export function StudyView() {
 
     setAnalyzingPhotos(true);
     setAnalyzeRetakeReason(null);
+    setAnalyzeUncertainParts([]);
     const tempDocIds: string[] = [];
     try {
       for (const att of analyzableFiles) {
@@ -369,6 +388,7 @@ export function StudyView() {
         suggestedTitle: string;
         extractedExplanation: string;
         suggestedTopics: string[];
+        uncertainParts?: string[];
       }>('/api/study/daily-log/analyze', {
         method: 'POST',
         body: JSON.stringify({
@@ -383,6 +403,9 @@ export function StudyView() {
           analysis.retakeReason ||
             'La imagen no se lee con nitidez. Repite la foto con buena iluminación para un mejor resultado.'
         );
+      }
+      if (Array.isArray(analysis.uncertainParts) && analysis.uncertainParts.length > 0) {
+        setAnalyzeUncertainParts(analysis.uncertainParts.filter(Boolean));
       }
       if (analysis.suggestedTitle && !dailyTitle.trim()) {
         setDailyTitle(analysis.suggestedTitle);
@@ -443,6 +466,7 @@ export function StudyView() {
       setDailyTopicTags([]);
       setDailyAttachments([]);
       setAnalyzeRetakeReason(null);
+      setAnalyzeUncertainParts([]);
       showToast('Registro diario guardado en tus apuntes (+15 XP).', 'success');
       void refreshProfile();
     } catch (err) {
@@ -537,10 +561,9 @@ export function StudyView() {
   const subjectMap = new Map(subjects.map((s) => [s.id, s]));
 
   return (
-    <div className="space-y-6">
-      {/* Header & Mode Switcher */}
-      <header className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div>
+    <div className="space-y-8">
+      {!embedded && (
+        <header>
           <div className="flex items-center gap-2 text-xs font-medium text-blue-600 dark:text-blue-400">
             <BookOpen className="w-4 h-4" />
             <span>Centro de Estudio y Smart Study</span>
@@ -548,38 +571,11 @@ export function StudyView() {
           <h1 className="mt-1 font-display text-2xl font-bold text-slate-900 dark:text-white">
             Estudiar y Registrar Aprendizaje
           </h1>
-        </div>
+        </header>
+      )}
 
-        {/* Tab Switcher */}
-        <div className="flex items-center gap-1 p-1 glass-control rounded-xl self-start md:self-auto">
-          <button
-            type="button"
-            onClick={() => setActiveTab('timer')}
-            className={`px-4 py-2 min-h-[40px] text-xs font-semibold rounded-lg transition-all whitespace-nowrap ${
-              activeTab === 'timer'
-                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
-                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-            }`}
-          >
-            Cronómetro y Foco
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('daily_log')}
-            className={`px-4 py-2 min-h-[40px] text-xs font-semibold rounded-lg transition-all whitespace-nowrap ${
-              activeTab === 'daily_log'
-                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
-                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-            }`}
-          >
-            ¿Qué has hecho hoy?
-          </button>
-        </div>
-      </header>
-
-      {/* TAB 1: TIMER & STATS */}
-      {activeTab === 'timer' && (
-        <div className="space-y-6">
+      {/* LIVE TIMER + SESSION CONTROLS */}
+      <div className="space-y-6">
           <div className="glass-panel rounded-2xl p-6 md:p-8 space-y-6">
             {activeSession ? (
               <div className="flex flex-col md:flex-row md:items-center justify-between gap-6">
@@ -898,11 +894,9 @@ export function StudyView() {
             )}
           </section>
         </div>
-      )}
 
-      {/* TAB 2: SMART STUDY DAILY LEARNING LOG */}
-      {activeTab === 'daily_log' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+      {/* SMART STUDY DAILY LEARNING LOG (Unified directly below Timer) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           <div className="lg:col-span-6 space-y-5">
             <div className="glass-panel rounded-2xl p-6 space-y-5">
               <div>
@@ -1023,6 +1017,20 @@ export function StudyView() {
                     <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 p-3 flex items-start gap-2 text-xs text-amber-900 dark:text-amber-200">
                       <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                       <span>{analyzeRetakeReason}</span>
+                    </div>
+                  )}
+
+                  {analyzeUncertainParts.length > 0 && (
+                    <div className="rounded-xl border border-amber-300/80 dark:border-amber-800/80 bg-amber-50/70 dark:bg-amber-950/25 p-3 space-y-1.5 text-xs text-amber-900 dark:text-amber-200">
+                      <div className="flex items-center gap-1.5 font-semibold">
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                        <span>Partes poco legibles o dudosas detectadas (revísalas antes de guardar):</span>
+                      </div>
+                      <ul className="list-disc pl-5 space-y-0.5 text-[11px]">
+                        {analyzeUncertainParts.map((part, idx) => (
+                          <li key={idx}>{part}</li>
+                        ))}
+                      </ul>
                     </div>
                   )}
 
@@ -1359,6 +1367,7 @@ export function StudyView() {
                                   route: 'ai',
                                   aiTool: 'whiteboard',
                                   subjectId: log.subjectId || null,
+                                  aiNoteId: log.id,
                                   aiPrompt: `${log.title}\n\n${log.content || ''}`.slice(0, 3000),
                                 },
                               })
@@ -1377,8 +1386,55 @@ export function StudyView() {
                               new CustomEvent('mystudent:navigate', {
                                 detail: {
                                   route: 'ai',
+                                  aiTool: 'summarize',
+                                  subjectId: log.subjectId || null,
+                                  aiNoteId: log.id,
+                                  aiPrompt: `Haz un resumen estructurado con los puntos clave de esta clase sobre "${log.title}":\n\n${(
+                                    log.content || ''
+                                  ).slice(0, 2200)}`,
+                                },
+                              })
+                            )
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                        >
+                          <Sparkles className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                          <span>Resumir con IA</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() =>
+                            window.dispatchEvent(
+                              new CustomEvent('mystudent:navigate', {
+                                detail: {
+                                  route: 'ai',
+                                  aiTool: 'flashcards',
+                                  subjectId: log.subjectId || null,
+                                  aiNoteId: log.id,
+                                  aiPrompt: `Crea 8 flashcards de repaso sobre "${log.title}":\n\n${(
+                                    log.content || ''
+                                  ).slice(0, 2200)}`,
+                                },
+                              })
+                            )
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                        >
+                          <Layers className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                          <span>Flashcards IA</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() =>
+                            window.dispatchEvent(
+                              new CustomEvent('mystudent:navigate', {
+                                detail: {
+                                  route: 'ai',
                                   aiTool: 'chat',
                                   subjectId: log.subjectId || null,
+                                  aiNoteId: log.id,
                                   aiPrompt: `Ayúdame a repasar lo que vimos en clase sobre "${log.title}":\n\n${(
                                     log.content || ''
                                   ).slice(0, 2200)}`,
@@ -1399,7 +1455,6 @@ export function StudyView() {
             )}
           </div>
         </div>
-      )}
 
       {/* Camera Modal */}
       <HomeworkCameraModal

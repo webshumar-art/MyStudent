@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
 import { useToast } from '../../contexts/ToastContext.tsx';
+import { FocusExpandable, FocusTriggerButton } from '../../components/ui/FocusMode.tsx';
 import { RichMathProse } from './AIPizarra.tsx';
 import type {
   AIAssessmentItem,
@@ -58,43 +59,60 @@ export function InlineSummaryCard({ material, onSavedNote }: InlineSummaryCardPr
   };
 
   return (
-    <div className="mt-3 rounded-2xl border border-blue-200/80 dark:border-blue-900/60 bg-white/90 dark:bg-slate-900/90 p-4 space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <p className="text-[11px] font-semibold uppercase tracking-wider text-blue-600 dark:text-blue-400">
-            Resumen estructurado
-          </p>
-          <h4 className="font-display text-sm font-bold text-slate-900 dark:text-white">
-            {material.title}
-          </h4>
-        </div>
-        <button
-          type="button"
-          disabled={saving}
-          onClick={() => void handleSaveNote()}
-          className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 min-h-[40px] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-blue-50/70 dark:hover:bg-slate-700 whitespace-nowrap shrink-0"
+    <FocusExpandable
+      title={material.title}
+      subtitle="Resumen estructurado"
+      mode="overlay"
+      maxWidthClass="max-w-6xl"
+      className="mt-3"
+    >
+      {({ isFocused, toggleFocus }) => (
+        <div
+          className={`rounded-2xl border border-blue-200/80 dark:border-blue-900/60 bg-white/95 dark:bg-slate-900/95 ${
+            isFocused ? 'flex-1 min-h-full p-5 sm:p-8 space-y-5' : 'p-4 space-y-3'
+          }`}
         >
-          <BookmarkPlus className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-          <span>{saving ? 'Guardando...' : savedNoteId ? 'Guardado en apuntes' : 'Guardar en apuntes'}</span>
-        </button>
-      </div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-blue-600 dark:text-blue-400">
+                Resumen estructurado
+              </p>
+              <h4 className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                {material.title}
+              </h4>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <FocusTriggerButton isFocused={isFocused} onClick={toggleFocus} />
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void handleSaveNote()}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 min-h-[40px] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-blue-50/70 dark:hover:bg-slate-700 whitespace-nowrap shrink-0"
+              >
+                <BookmarkPlus className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                <span>{saving ? 'Guardando...' : savedNoteId ? 'Guardado en apuntes' : 'Guardar en apuntes'}</span>
+              </button>
+            </div>
+          </div>
 
-      {payload.summaryMarkdown && <RichMathProse text={payload.summaryMarkdown} />}
+          {payload.summaryMarkdown && <RichMathProse text={payload.summaryMarkdown} />}
 
-      {highlights.length > 0 && (
-        <div className="rounded-xl bg-blue-50/70 dark:bg-blue-950/35 border border-blue-100 dark:border-blue-900/50 p-3 space-y-1.5">
-          <p className="text-xs font-semibold text-blue-800 dark:text-blue-200">Ideas clave</p>
-          <ul className="space-y-1 text-xs text-slate-700 dark:text-slate-200">
-            {highlights.map((h, i) => (
-              <li key={i} className="flex items-start gap-2">
-                <span className="mt-1.5 w-1.5 h-1.5 rounded-full bg-blue-500 shrink-0" />
-                <span>{h}</span>
-              </li>
-            ))}
-          </ul>
+          {highlights.length > 0 && (
+            <div className="rounded-xl bg-blue-50/70 dark:bg-blue-950/35 border border-blue-100 dark:border-blue-900/50 p-3 space-y-1.5">
+              <p className="text-xs font-semibold text-blue-800 dark:text-blue-200">Ideas clave</p>
+              <ul className="space-y-1 text-xs text-slate-700 dark:text-slate-200">
+                {highlights.map((h, i) => (
+                  <li key={i} className="flex items-start gap-2">
+                    <span className="mt-1.5 w-1.5 h-1.5 rounded-full bg-blue-500 shrink-0" />
+                    <span>{h}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
         </div>
       )}
-    </div>
+    </FocusExpandable>
   );
 }
 
@@ -137,93 +155,141 @@ export function InlineFlashcardsCard({ material }: InlineFlashcardsCardProps) {
   };
 
   return (
-    <div className="mt-3 rounded-2xl border border-blue-200/80 dark:border-blue-900/60 bg-white/90 dark:bg-slate-900/90 p-4 space-y-3">
-      <div className="flex items-center justify-between gap-2">
-        <div>
-          <p className="text-[11px] font-semibold uppercase tracking-wider text-blue-600 dark:text-blue-400">
-            Mazo de Flashcards
-          </p>
-          <h4 className="font-display text-sm font-bold text-slate-900 dark:text-white">
-            {material.title}
-          </h4>
-        </div>
-        <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-          {index + 1} / {cards.length}
-        </span>
-      </div>
-
-      <button
-        type="button"
-        onClick={() => setFlipped((f) => !f)}
-        className={`w-full min-h-[140px] rounded-2xl border p-5 text-center flex flex-col items-center justify-center gap-2 transition-colors ${
-          flipped
-            ? 'border-blue-400 bg-blue-50/70 dark:bg-blue-950/35'
-            : 'border-slate-200 dark:border-slate-700 bg-slate-50/75 dark:bg-slate-950/70 hover:border-blue-300'
-        }`}
-      >
-        <span className="text-[11px] font-semibold uppercase tracking-wider text-blue-600 dark:text-blue-400">
-          {flipped ? 'Respuesta' : current.tag ? `Pregunta · ${current.tag}` : 'Pregunta (pulsa para girar)'}
-        </span>
-        <div className="max-w-lg">
-          <RichMathProse text={flipped ? current.back : current.front} className="text-center font-medium" />
-        </div>
-      </button>
-
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            disabled={index === 0}
-            onClick={() => {
-              setFlipped(false);
-              setIndex((i) => Math.max(0, i - 1));
-            }}
-            className="inline-flex items-center gap-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 min-h-[40px] text-xs font-medium text-slate-700 dark:text-slate-200 disabled:opacity-40"
+    <FocusExpandable
+      title={material.title}
+      subtitle={`Mazo de Flashcards · Tarjeta ${index + 1} de ${cards.length}`}
+      mode="overlay"
+      maxWidthClass="max-w-5xl"
+      className="mt-3"
+    >
+      {({ isFocused, toggleFocus }) => {
+        const progressPct = Math.round(((index + 1) / Math.max(1, cards.length)) * 100);
+        return (
+          <div
+            className={
+              isFocused
+                ? 'flex-1 h-full flex flex-col justify-between gap-6 py-2'
+                : 'rounded-2xl border border-blue-200/80 dark:border-blue-900/60 bg-white/95 dark:bg-slate-900/95 p-4 space-y-3'
+            }
           >
-            <ChevronLeft className="w-3.5 h-3.5" />
-            <span>Anterior</span>
-          </button>
-          <button
-            type="button"
-            disabled={index >= cards.length - 1}
-            onClick={() => {
-              setFlipped(false);
-              setIndex((i) => Math.min(cards.length - 1, i + 1));
-            }}
-            className="inline-flex items-center gap-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 min-h-[40px] text-xs font-medium text-slate-700 dark:text-slate-200 disabled:opacity-40"
-          >
-            <span>Siguiente</span>
-            <ChevronRight className="w-3.5 h-3.5" />
-          </button>
-        </div>
+            <div className="space-y-3 shrink-0">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-blue-600 dark:text-blue-400">
+                    Mazo de Flashcards
+                  </p>
+                  <h4
+                    className={`font-display font-bold text-slate-900 dark:text-white ${
+                      isFocused ? 'text-xl sm:text-2xl' : 'text-sm'
+                    }`}
+                  >
+                    {material.title}
+                  </h4>
+                </div>
+                <div className="flex items-center gap-2.5">
+                  <span className="text-xs sm:text-sm font-mono font-semibold tabular-nums text-slate-500 dark:text-slate-400">
+                    {index + 1} / {cards.length}
+                  </span>
+                  <FocusTriggerButton isFocused={isFocused} onClick={toggleFocus} compact={!isFocused} />
+                </div>
+              </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
-          {(['HARD', 'NORMAL', 'EASY'] as const).map((ease) => {
-            const label = ease === 'EASY' ? 'Fácil' : ease === 'NORMAL' ? 'Normal' : 'Difícil';
-            const selected = ratings[index] === ease;
-            return (
-              <button
-                key={ease}
-                type="button"
-                disabled={savingEase !== null}
-                onClick={() => void handleRate(ease)}
-                className={`rounded-xl px-3 py-2 min-h-[40px] text-xs font-semibold transition-colors ${
-                  selected
-                    ? 'liquid-btn-primary'
-                    : ease === 'EASY'
-                    ? 'border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
-                    : ease === 'HARD'
-                    ? 'border border-amber-200 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300'
-                    : 'border border-blue-200 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/30 text-blue-700 dark:text-blue-300'
-                }`}
-              >
-                {label}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-    </div>
+              {isFocused && (
+                <div className="h-1.5 w-full rounded-full bg-slate-200/80 dark:bg-slate-800 overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-blue-600 transition-all duration-300"
+                    style={{ width: `${progressPct}%` }}
+                  />
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setFlipped((f) => !f)}
+              className={`w-full ${
+                isFocused
+                  ? 'flex-1 min-h-[50vh] rounded-3xl p-8 sm:p-14 gap-5 glass-panel shadow-lg'
+                  : 'min-h-[140px] rounded-2xl p-5 gap-2 border'
+              } text-center flex flex-col items-center justify-center transition-all ${
+                flipped
+                  ? 'border-blue-400 bg-blue-50/80 dark:bg-blue-950/40'
+                  : 'border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-950/70 hover:border-blue-300'
+              }`}
+            >
+              <span className="text-[11px] sm:text-xs font-semibold uppercase tracking-wider text-blue-600 dark:text-blue-400">
+                {flipped
+                  ? 'Respuesta'
+                  : current.tag
+                  ? `Pregunta · ${current.tag}`
+                  : 'Pregunta · Pulsa para girar'}
+              </span>
+              <div className={isFocused ? 'max-w-3xl text-lg sm:text-2xl leading-relaxed' : 'max-w-lg'}>
+                <RichMathProse text={flipped ? current.back : current.front} className="text-center font-medium" />
+              </div>
+              <span className="text-[11px] text-slate-400 dark:text-slate-500 pt-2">
+                {flipped ? 'Pulsa para volver a la pregunta' : 'Pulsa para ver la respuesta'}
+              </span>
+            </button>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={index === 0}
+                  onClick={() => {
+                    setFlipped(false);
+                    setIndex((i) => Math.max(0, i - 1));
+                  }}
+                  className="glass-control inline-flex items-center gap-1.5 rounded-xl px-4 py-2.5 min-h-[42px] text-xs font-semibold text-slate-700 dark:text-slate-200 disabled:opacity-40 whitespace-nowrap"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                  <span>Anterior</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={index >= cards.length - 1}
+                  onClick={() => {
+                    setFlipped(false);
+                    setIndex((i) => Math.min(cards.length - 1, i + 1));
+                  }}
+                  className="glass-control inline-flex items-center gap-1.5 rounded-xl px-4 py-2.5 min-h-[42px] text-xs font-semibold text-slate-700 dark:text-slate-200 disabled:opacity-40 whitespace-nowrap"
+                >
+                  <span>Siguiente</span>
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {(['HARD', 'NORMAL', 'EASY'] as const).map((ease) => {
+                  const label = ease === 'EASY' ? 'Fácil' : ease === 'NORMAL' ? 'Normal' : 'Difícil';
+                  const selected = ratings[index] === ease;
+                  return (
+                    <button
+                      key={ease}
+                      type="button"
+                      disabled={savingEase !== null}
+                      onClick={() => void handleRate(ease)}
+                      className={`rounded-xl px-4 py-2.5 min-h-[42px] text-xs font-semibold transition-colors whitespace-nowrap ${
+                        selected
+                          ? 'liquid-btn-primary'
+                          : ease === 'EASY'
+                          ? 'border border-emerald-200 dark:border-emerald-800 bg-emerald-50/75 dark:bg-emerald-950/35 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100/70'
+                          : ease === 'HARD'
+                          ? 'border border-amber-200 dark:border-amber-800 bg-amber-50/75 dark:bg-amber-950/35 text-amber-800 dark:text-amber-300 hover:bg-amber-100/70'
+                          : 'border border-blue-200 dark:border-blue-800 bg-blue-50/75 dark:bg-blue-950/35 text-blue-700 dark:text-blue-300 hover:bg-blue-100/70'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        );
+      }}
+    </FocusExpandable>
   );
 }
 
@@ -263,7 +329,19 @@ export function InlineAssessmentCard({
   };
 
   return (
-    <div className="mt-3 rounded-2xl border border-blue-200/80 dark:border-blue-900/60 bg-white/90 dark:bg-slate-900/90 p-4 space-y-4">
+    <FocusExpandable
+      title={assessment.title}
+      subtitle={`${assessment.kind === 'DIAGNOSTIC' ? 'Diagnóstico de nivel' : 'Test interactivo'} · ${assessment.difficulty}`}
+      mode="overlay"
+      maxWidthClass="max-w-6xl"
+      className="mt-3"
+    >
+      {({ isFocused, toggleFocus }) => (
+    <div
+      className={`rounded-2xl border border-blue-200/80 dark:border-blue-900/60 bg-white/95 dark:bg-slate-900/95 ${
+        isFocused ? 'flex-1 min-h-full p-5 sm:p-8 space-y-5' : 'p-4 space-y-4'
+      }`}
+    >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <p className="text-[11px] font-semibold uppercase tracking-wider text-blue-600 dark:text-blue-400">
@@ -274,11 +352,14 @@ export function InlineAssessmentCard({
             {assessment.title}
           </h4>
         </div>
-        {isSubmitted && assessment.scorePercent !== null && (
-          <span className="rounded-xl bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 px-3 py-1.5 text-xs font-mono font-bold tabular-nums text-blue-700 dark:text-blue-300">
-            Nota: {assessment.scorePercent}%
-          </span>
-        )}
+        <div className="flex items-center gap-2">
+          {isSubmitted && assessment.scorePercent !== null && (
+            <span className="rounded-xl bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 px-3 py-1.5 text-xs font-mono font-bold tabular-nums text-blue-700 dark:text-blue-300">
+              Nota: {assessment.scorePercent}%
+            </span>
+          )}
+          <FocusTriggerButton isFocused={isFocused} onClick={toggleFocus} />
+        </div>
       </div>
 
       <div className="space-y-3">
@@ -397,6 +478,8 @@ export function InlineAssessmentCard({
         </div>
       )}
     </div>
+      )}
+    </FocusExpandable>
   );
 }
 
@@ -446,57 +529,74 @@ export function InlineStudyPlanCard({ plan: initialPlan }: InlineStudyPlanCardPr
   };
 
   return (
-    <div className="mt-3 rounded-2xl border border-blue-200/80 dark:border-blue-900/60 bg-white/90 dark:bg-slate-900/90 p-4 space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <p className="text-[11px] font-semibold uppercase tracking-wider text-blue-600 dark:text-blue-400">
-            Plan de estudio · Progreso {plan.progressPercent}%
-          </p>
-          <h4 className="font-display text-sm font-bold text-slate-900 dark:text-white">
-            {plan.title}
-          </h4>
-        </div>
-        <button
-          type="button"
-          disabled={syncing}
-          onClick={() => void handleSyncCalendar()}
-          className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 min-h-[40px] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-blue-50/70 dark:hover:bg-slate-700 whitespace-nowrap shrink-0"
+    <FocusExpandable
+      title={plan.title}
+      subtitle={`Plan de estudio · Progreso ${plan.progressPercent}%`}
+      mode="overlay"
+      maxWidthClass="max-w-6xl"
+      className="mt-3"
+    >
+      {({ isFocused, toggleFocus }) => (
+        <div
+          className={`rounded-2xl border border-blue-200/80 dark:border-blue-900/60 bg-white/95 dark:bg-slate-900/95 ${
+            isFocused ? 'flex-1 min-h-full p-5 sm:p-8 space-y-5' : 'p-4 space-y-3'
+          }`}
         >
-          <CalendarCheck className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-          <span>{syncing ? 'Sincronizando...' : 'Sincronizar calendario'}</span>
-        </button>
-      </div>
-
-      <div className="divide-y divide-slate-100 dark:divide-slate-800">
-        {(plan.sessionsJson || []).map((s) => (
-          <label
-            key={s.id}
-            className="py-2.5 flex items-start gap-3 cursor-pointer text-xs"
-          >
-            <input
-              type="checkbox"
-              checked={Boolean(s.completed)}
-              onChange={() => void handleToggle(s.id)}
-              className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
-            />
-            <div className="min-w-0 flex-1">
-              <p
-                className={`font-medium ${
-                  s.completed
-                    ? 'line-through text-slate-400'
-                    : 'text-slate-900 dark:text-slate-100'
-                }`}
-              >
-                {s.subjectName}: {s.topic}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-blue-600 dark:text-blue-400">
+                Plan de estudio · Progreso {plan.progressPercent}%
               </p>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                {s.date} · {s.startTime} ({s.durationMinutes} min) · {s.technique}
-              </p>
+              <h4 className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                {plan.title}
+              </h4>
             </div>
-          </label>
-        ))}
-      </div>
-    </div>
+            <div className="flex items-center gap-1.5">
+              <FocusTriggerButton isFocused={isFocused} onClick={toggleFocus} compact />
+              <button
+                type="button"
+                disabled={syncing}
+                onClick={() => void handleSyncCalendar()}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 min-h-[40px] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-blue-50/70 dark:hover:bg-slate-700 whitespace-nowrap shrink-0"
+              >
+                <CalendarCheck className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                <span>{syncing ? 'Sincronizando...' : 'Sincronizar calendario'}</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="divide-y divide-slate-100 dark:divide-slate-800">
+            {(plan.sessionsJson || []).map((s) => (
+              <label
+                key={s.id}
+                className="py-2.5 flex items-start gap-3 cursor-pointer text-xs"
+              >
+                <input
+                  type="checkbox"
+                  checked={Boolean(s.completed)}
+                  onChange={() => void handleToggle(s.id)}
+                  className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                />
+                <div className="min-w-0 flex-1">
+                  <p
+                    className={`font-medium ${
+                      s.completed
+                        ? 'line-through text-slate-400'
+                        : 'text-slate-900 dark:text-slate-100'
+                    }`}
+                  >
+                    {s.subjectName}: {s.topic}
+                  </p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                    {s.date} · {s.startTime} ({s.durationMinutes} min) · {s.technique}
+                  </p>
+                </div>
+              </label>
+            ))}
+          </div>
+        </div>
+      )}
+    </FocusExpandable>
   );
 }
 

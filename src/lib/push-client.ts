@@ -28,7 +28,9 @@ export async function getBrowserPushState(): Promise<BrowserPushState> {
   }
 
   try {
-    const reg = await navigator.serviceWorker.getRegistration('/sw.js');
+    const reg =
+      (await navigator.serviceWorker.getRegistration()) ||
+      (await navigator.serviceWorker.getRegistration('/sw.js'));
     const sub = reg ? await reg.pushManager.getSubscription() : null;
     return {
       supported: true,
@@ -86,8 +88,11 @@ export async function subscribeBrowserToWebPush(vapidPublicKey: string) {
     );
   }
 
-  const registration = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
-  await navigator.serviceWorker.ready;
+  const existingReg = await navigator.serviceWorker.getRegistration();
+  if (!existingReg) {
+    await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+  }
+  const registration = await navigator.serviceWorker.ready;
 
   let subscription = await registration.pushManager.getSubscription();
   if (!subscription) {
@@ -115,7 +120,9 @@ export async function subscribeBrowserToWebPush(vapidPublicKey: string) {
 
 export async function unsubscribeBrowserFromWebPush(): Promise<void> {
   if (!('serviceWorker' in navigator)) return;
-  const reg = await navigator.serviceWorker.getRegistration('/sw.js');
+  const reg =
+    (await navigator.serviceWorker.getRegistration()) ||
+    (await navigator.serviceWorker.getRegistration('/sw.js'));
   if (!reg) return;
   const sub = await reg.pushManager.getSubscription();
   if (sub) {

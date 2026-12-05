@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
 import { useToast } from '../../contexts/ToastContext.tsx';
+import { FocusExpandable, FocusTriggerButton } from '../../components/ui/FocusMode.tsx';
 import { HomeworkCameraModal } from './HomeworkCameraModal.tsx';
 import type {
   AIDocumentItem,
@@ -882,6 +883,13 @@ export function AIPizarra({
 
       {/* Whiteboard Stage */}
       {activeLesson ? (
+        <FocusExpandable
+          title={activeLesson.title}
+          subtitle={activeLesson.subjectHint || 'Pizarra interactiva paso a paso'}
+          mode="workspace"
+          maxWidthClass="max-w-6xl"
+        >
+          {({ isFocused, toggleFocus }) => (
         <section className="rounded-3xl glass-panel overflow-hidden border border-slate-200/80 dark:border-slate-700/80">
           {/* Top Classroom Header */}
           <div className="border-b border-slate-200/70 dark:border-white/10 bg-blue-50/55 dark:bg-slate-950/60 px-4 sm:px-5 py-3.5 flex flex-col gap-3">
@@ -915,16 +923,24 @@ export function AIPizarra({
                 )}
               </div>
 
-              {onClose && (
-                <button
-                  type="button"
-                  onClick={onClose}
-                  aria-label="Cerrar pizarra"
-                  className="rounded-xl p-2 min-w-[40px] min-h-[40px] flex items-center justify-center text-slate-500 hover:bg-white/80 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white shrink-0"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              )}
+              <div className="flex items-center gap-1.5 shrink-0">
+                <FocusTriggerButton
+                  isFocused={isFocused}
+                  onClick={toggleFocus}
+                  label="Ampliar"
+                  exitLabel="Reducir"
+                />
+                {onClose && (
+                  <button
+                    type="button"
+                    onClick={onClose}
+                    aria-label="Cerrar pizarra"
+                    className="rounded-xl p-2 min-w-[40px] min-h-[40px] flex items-center justify-center text-slate-500 hover:bg-white/80 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white shrink-0"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1083,7 +1099,11 @@ export function AIPizarra({
           )}
 
           {/* Rendered Blocks */}
-          <div className="p-4 sm:p-6 space-y-4 bg-gradient-to-b from-blue-50/35 to-white/60 dark:from-slate-950/60 dark:to-slate-900/50 max-h-[68vh] overflow-y-auto">
+          <div
+            className={`p-4 sm:p-6 space-y-4 bg-gradient-to-b from-blue-50/35 to-white/60 dark:from-slate-950/60 dark:to-slate-900/50 ${
+              isFocused ? 'max-h-none' : 'max-h-[68vh] overflow-y-auto'
+            }`}
+          >
             {shownBlocks.map((block, idx) => (
               <motion.div
                 key={block.id || idx}
@@ -1265,6 +1285,8 @@ export function AIPizarra({
             )}
           </div>
         </section>
+          )}
+        </FocusExpandable>
       ) : (
         <div className="rounded-3xl glass-panel p-8 text-center space-y-2">
           <p className="text-sm font-semibold text-slate-900 dark:text-white">

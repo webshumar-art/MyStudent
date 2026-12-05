@@ -65,7 +65,14 @@ export interface Subject {
   description: string;
   teacher?: string;
   classroom?: string;
+  topicsJson?: string[];
   createdAt: string;
+}
+
+export interface AcademicTaskSubtask {
+  id: string;
+  title: string;
+  done: boolean;
 }
 
 export interface AcademicTask {
@@ -77,8 +84,15 @@ export interface AcademicTask {
   dueDate: string | null;
   priority: 'LOW' | 'MEDIUM' | 'HIGH';
   status: 'PENDING' | 'IN_PROGRESS' | 'COMPLETED';
+  subtasksJson?: AcademicTaskSubtask[];
   completedAt: string | null;
   createdAt: string;
+}
+
+export interface ExamTopicItem {
+  id: string;
+  title: string;
+  done: boolean;
 }
 
 export interface Exam {
@@ -90,6 +104,8 @@ export interface Exam {
   examTime: string | null;
   description: string;
   syllabus: string;
+  topicsJson?: ExamTopicItem[];
+  linkedGradeId?: string | null;
   prepStatus: 'NOT_STARTED' | 'IN_PROGRESS' | 'READY';
 }
 
@@ -105,11 +121,15 @@ export interface CalendarEvent {
   allDay: boolean;
 }
 
+export type NoteStudyStatus = 'RAW' | 'REVIEWED' | 'MASTERED';
+
 export interface Note {
   id: string;
   subjectId: string | null;
   title: string;
   content: string;
+  summary?: string;
+  studyStatus?: NoteStudyStatus;
   category: string;
   visibility?: 'PRIVATE' | 'SHARED';
   shareCount?: number;
@@ -362,10 +382,16 @@ export interface SmartReminderSuggestion {
 
 export type AppRoute =
   | 'dashboard'
+  | 'study'
   | 'ai'
+  | 'community'
+  | 'calendar'
+  | 'profile'
+  | 'admin';
+
+export type LegacyAppRoute =
   | 'academic'
   | 'schedule'
-  | 'study'
   | 'study_rooms'
   | 'reminders'
   | 'classes'
@@ -377,8 +403,9 @@ export type AppRoute =
   | 'legal'
   | 'recruitment'
   | 'support'
-  | 'analytics'
-  | 'admin';
+  | 'analytics';
+
+export type AnyAppRoute = AppRoute | LegacyAppRoute;
 
 export type InviteType = 'REFERRAL' | 'FRIEND' | 'CLASS' | 'GROUP';
 export type InviteStatus = 'ACTIVE' | 'REVOKED' | 'EXPIRED' | 'EXHAUSTED';
@@ -482,8 +509,12 @@ export interface NotificationPreferencesData {
   invitations: boolean;
   events: boolean;
   challenges: boolean;
+  roomActivity?: boolean;
   securityAlerts: boolean;
   unsubscribedOptionalEmails: boolean;
+  quietHoursStart?: string | null;
+  quietHoursEnd?: string | null;
+  timezone?: string;
   updatedAt?: string;
 }
 

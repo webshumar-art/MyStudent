@@ -1,6 +1,7 @@
 import { GoogleGenAI, ThinkingLevel, type Content, type Part } from '@google/genai';
 import type {
   AIProviderAdapter,
+  AIProviderError,
   AIProviderGenerateInput,
   AIProviderResult,
   ThinkingEffort,
@@ -22,14 +23,27 @@ function mapThinkingLevel(effort?: ThinkingEffort): ThinkingLevel {
   }
 }
 
+function makeGeminiError(
+  message: string,
+  code: string,
+  options: { httpStatus?: number; retryable?: boolean } = {}
+): AIProviderError {
+  const err = new Error(message) as AIProviderError;
+  err.code = code;
+  err.httpStatus = options.httpStatus;
+  err.retryable = Boolean(options.retryable);
+  err.providerKey = 'gemini';
+  return err;
+}
+
 function getClient(): GoogleGenAI {
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) {
-    const err = new Error(
-      'El servicio Gemini no está configurado en el servidor (falta GEMINI_API_KEY).'
-    ) as Error & { code?: string };
-    err.code = 'PROVIDER_NOT_CONFIGURED';
-    throw err;
+    throw makeGeminiError(
+      'El servicio Gemini no está configurado en el servidor (falta GEMINI_API_KEY).',
+      'PROVIDER_NOT_CONFIGURED',
+      { retryable: false }
+    );
   }
   return new GoogleGenAI({
     apiKey,
@@ -119,57 +133,74 @@ function buildConfig(input: AIProviderGenerateInput): Record<string, unknown> {
   return config;
 }
 
-function normalizeGeminiError(error: unknown): Error & { code?: string; retryable?: boolean } {
+function normalizeGeminiError(error: unknown, abortedByCaller?: boolean): AIProviderError {
+  if (abortedByCaller) {
+    return makeGeminiError('Generación detenida por el usuario.', 'ABORTED', { retryable: false });
+  }
+  if (error && typeof error === 'object' && 'providerKey' in error && 'code' in error) {
+    return error as AIProviderError;
+  }
+
   const rawMessage = error instanceof Error ? error.message : String(error || 'Error Gemini');
   const lower = rawMessage.toLowerCase();
 
-  if (
-    error instanceof Error &&
-    (error.name === 'AbortError' || lower.includes('abort'))
-  ) {
-    const e = new Error('Generación detenida por el usuario.') as Error & {
-      code?: string;
-      retryable?: boolean;
-    };
-    e.code = 'ABORTED';
-    e.retryable = false;
-    return e;
+  if (error instanceof Error && (error.name === 'AbortError' || lower.includes('abort'))) {
+    return makeGeminiError('Generación detenida por el usuario.', 'ABORTED', { retryable: false });
   }
 
-  if (lower.includes('429') || lower.includes('rate') || lower.includes('quota')) {
-    const e = new Error(
-      'El proveedor de IA ha alcanzado su límite temporal de peticiones. Inténtalo de nuevo en unos segundos.'
-    ) as Error & { code?: string; retryable?: boolean };
-    e.code = 'PROVIDER_RATE_LIMIT';
-    e.retryable = true;
-    return e;
+  if (lower.includes('429') || lower.includes('rate') || lower.includes('quota') || lower.includes('resource_exhausted')) {
+    return makeGeminiError(
+      'El proveedor de IA ha alcanzado su límite temporal de peticiones. Inténtalo de nuevo en unos segundos.',
+      'PROVIDER_RATE_LIMIT',
+      { httpStatus: 429, retryable: true }
+    );
   }
 
-  if (lower.includes('api key') || lower.includes('401') || lower.includes('403')) {
-    const e = new Error(
-      'La credencial del proveedor Gemini no es válida o no tiene permisos para este modelo.'
-    ) as Error & { code?: string; retryable?: boolean };
-    e.code = 'PROVIDER_AUTH_ERROR';
-    e.retryable = false;
-    return e;
+  if (lower.includes('api key') || lower.includes('401') || lower.includes('403') || lower.includes('permission_denied')) {
+    return makeGeminiError(
+      'La credencial del proveedor Gemini no es válida o no tiene permisos para este modelo.',
+      'PROVIDER_AUTH_ERROR',
+      { httpStatus: 403, retryable: false }
+    );
   }
 
   if (lower.includes('billing') || lower.includes('tier') || lower.includes('paid')) {
-    const e = new Error(
-      'El modelo seleccionado requiere facturación activa en el proveedor.'
-    ) as Error & { code?: string; retryable?: boolean };
-    e.code = 'MODEL_REQUIRES_BILLING';
-    e.retryable = false;
-    return e;
+    return makeGeminiError(
+      'El modelo seleccionado requiere facturación activa en el proveedor.',
+      'MODEL_REQUIRES_BILLING',
+      { retryable: false }
+    );
   }
 
-  const e = new Error(rawMessage || 'No se pudo completar la generación con Gemini.') as Error & {
-    code?: string;
-    retryable?: boolean;
-  };
-  e.code = 'PROVIDER_ERROR';
-  e.retryable = lower.includes('503') || lower.includes('timeout') || lower.includes('unavailable');
-  return e;
+  if (lower.includes('503') || lower.includes('502') || lower.includes('500') || lower.includes('unavailable') || lower.includes('overloaded')) {
+    return makeGeminiError(
+      'El servicio de Gemini está saturado o no disponible temporalmente.',
+      'PROVIDER_UNAVAILABLE',
+      { httpStatus: 503, retryable: true }
+    );
+  }
+
+  if (lower.includes('timeout') || lower.includes('timed out') || lower.includes('deadline')) {
+    return makeGeminiError(
+      'Tiempo de espera agotado al consultar Gemini.',
+      'PROVIDER_TIMEOUT',
+      { httpStatus: 504, retryable: true }
+    );
+  }
+
+  if (lower.includes('404') || lower.includes('not_found') || lower.includes('not found')) {
+    return makeGeminiError(
+      'El modelo solicitado no está disponible en este momento.',
+      'MODEL_UNAVAILABLE',
+      { httpStatus: 404, retryable: false }
+    );
+  }
+
+  return makeGeminiError(
+    rawMessage || 'No se pudo completar la generación con Gemini.',
+    'PROVIDER_ERROR',
+    { retryable: false }
+  );
 }
 
 export class GeminiProvider implements AIProviderAdapter {
@@ -184,33 +215,24 @@ export class GeminiProvider implements AIProviderAdapter {
     const contents = buildContents(input);
     const config = buildConfig(input);
 
-    let lastErr: Error | null = null;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const response = await ai.models.generateContent({
-          model: input.modelKey,
-          contents,
-          config: config as never,
-        });
+    try {
+      const response = await ai.models.generateContent({
+        model: input.modelKey,
+        contents,
+        config: config as never,
+      });
 
-        const text = response.text || '';
-        const usage = response.usageMetadata;
-        return {
-          text,
-          inputTokens: Number(usage?.promptTokenCount || 0),
-          outputTokens: Number(usage?.candidatesTokenCount || 0),
-          finishReason: response.candidates?.[0]?.finishReason,
-        };
-      } catch (err) {
-        const normalized = normalizeGeminiError(err);
-        lastErr = normalized;
-        if (!normalized.retryable || input.signal?.aborted || attempt === 1) {
-          throw normalized;
-        }
-        await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
-      }
+      const text = response.text || '';
+      const usage = response.usageMetadata;
+      return {
+        text,
+        inputTokens: Number(usage?.promptTokenCount || 0),
+        outputTokens: Number(usage?.candidatesTokenCount || 0),
+        finishReason: response.candidates?.[0]?.finishReason,
+      };
+    } catch (err) {
+      throw normalizeGeminiError(err, input.signal?.aborted);
     }
-    throw lastErr || new Error('Error desconocido en Gemini.');
   }
 
   async generateStream(
@@ -258,7 +280,7 @@ export class GeminiProvider implements AIProviderAdapter {
         finishReason,
       };
     } catch (err) {
-      throw normalizeGeminiError(err);
+      throw normalizeGeminiError(err, input.signal?.aborted);
     }
   }
 }

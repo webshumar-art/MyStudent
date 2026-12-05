@@ -12,31 +12,34 @@ import { requireAuth, type AuthRequest } from '../middleware/auth.ts';
 import { processDueRemindersForUser } from '../services/reminders.ts';
 import { getPushServiceStatus, sendWebPushToUser } from '../services/push.ts';
 import { getEmailServiceStatus } from '../services/email.ts';
+import {
+  getEffectiveNotificationPreferences,
+  getNotificationChannelCapabilities,
+} from '../services/notifications/NotificationEngine.ts';
+import { hasExtendedNotificationSchema } from '../services/audio/audioSchema.ts';
 
 const router = Router();
 router.use(requireAuth);
 
 async function getOrInitPreferences(userId: string) {
-  const [existing] = await db
-    .select()
-    .from(notificationPreferences)
-    .where(eq(notificationPreferences.userId, userId))
-    .limit(1);
-  if (existing) return existing;
+  const extended = await hasExtendedNotificationSchema();
+  if (extended) {
+    const [existing] = await db
+      .select()
+      .from(notificationPreferences)
+      .where(eq(notificationPreferences.userId, userId))
+      .limit(1);
+    if (existing) return existing;
 
-  const [created] = await db
-    .insert(notificationPreferences)
-    .values({ userId })
-    .onConflictDoNothing()
-    .returning();
+    const [created] = await db
+      .insert(notificationPreferences)
+      .values({ userId })
+      .onConflictDoNothing()
+      .returning();
 
-  if (created) return created;
-  const [refetched] = await db
-    .select()
-    .from(notificationPreferences)
-    .where(eq(notificationPreferences.userId, userId))
-    .limit(1);
-  return refetched;
+    if (created) return created;
+  }
+  return getEffectiveNotificationPreferences(userId);
 }
 
 router.get('/', async (req: AuthRequest, res) => {
@@ -62,7 +65,7 @@ router.get('/preferences', async (req: AuthRequest, res) => {
   try {
     const userId = req.profile!.id;
     const [prefs, devices] = await Promise.all([
-      getOrInitPreferences(userId),
+      getEffectiveNotificationPreferences(userId),
       db
         .select({
           id: pushSubscriptions.id,
@@ -84,6 +87,7 @@ router.get('/preferences', async (req: AuthRequest, res) => {
       preferences: prefs,
       devices,
       pushStatus: getPushServiceStatus(),
+      capabilities: getNotificationChannelCapabilities(),
       emailStatus: {
         configured: getEmailServiceStatus().configured,
       },
@@ -97,10 +101,14 @@ router.get('/preferences', async (req: AuthRequest, res) => {
 router.put('/preferences', async (req: AuthRequest, res) => {
   try {
     const userId = req.profile!.id;
-    const current = await getOrInitPreferences(userId);
+    const extended = await hasExtendedNotificationSchema();
+    const current = await getEffectiveNotificationPreferences(userId);
     const body = req.body || {};
 
-    const nextValues = {
+    // Ensure row exists before updating
+    await db.insert(notificationPreferences).values({ userId }).onConflictDoNothing();
+
+    const baseValues: Record<string, unknown> = {
       pushEnabled:
         body.pushEnabled !== undefined ? Boolean(body.pushEnabled) : current.pushEnabled,
       emailEnabled:
@@ -124,12 +132,27 @@ router.put('/preferences', async (req: AuthRequest, res) => {
       updatedAt: new Date(),
     };
 
-    const [updated] = await db
-      .update(notificationPreferences)
-      .set(nextValues)
-      .where(eq(notificationPreferences.userId, userId))
-      .returning();
+    if (extended) {
+      if (body.roomActivity !== undefined) baseValues.roomActivity = Boolean(body.roomActivity);
+      if (body.quietHoursStart !== undefined) {
+        const s = body.quietHoursStart ? String(body.quietHoursStart).trim() : null;
+        baseValues.quietHoursStart = s && /^\d{2}:\d{2}$/.test(s) ? s : null;
+      }
+      if (body.quietHoursEnd !== undefined) {
+        const e = body.quietHoursEnd ? String(body.quietHoursEnd).trim() : null;
+        baseValues.quietHoursEnd = e && /^\d{2}:\d{2}$/.test(e) ? e : null;
+      }
+      if (typeof body.timezone === 'string' && body.timezone.trim()) {
+        baseValues.timezone = body.timezone.trim().slice(0, 64);
+      }
+    }
 
+    await db
+      .update(notificationPreferences)
+      .set(baseValues)
+      .where(eq(notificationPreferences.userId, userId));
+
+    const updated = await getEffectiveNotificationPreferences(userId);
     res.json({ preferences: updated });
   } catch (error) {
     console.error('PUT /notifications/preferences error:', error);

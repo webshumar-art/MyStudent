@@ -30,6 +30,7 @@ import {
 import { apiFetch, ApiError } from '../../lib/api.ts';
 import { useToast } from '../../contexts/ToastContext.tsx';
 import { Modal } from '../../components/ui/Modal.tsx';
+import { FocusExpandable, FocusTriggerButton } from '../../components/ui/FocusMode.tsx';
 import { AIPizarra, InteractiveDiagram, InteractiveSVGChart, KaTeXMath } from '../ai/AIPizarra.tsx';
 import type { EphemeralStrokeState, RemoteCursorState } from './useRoomRealtime.ts';
 import type {
@@ -75,7 +76,57 @@ interface StudyRoomWhiteboardProps {
   ) => void;
   onAskAiExplainOnBoard?: () => void;
   externalSyncState?: StudyRoomWhiteboardState | null;
-  externalCleared?: boolean;
+  externalClearedNonce?: number;
+  onStateSynced?: (state: StudyRoomWhiteboardState) => void;
+}
+
+type WhiteboardSyncStatus = 'SYNCED' | 'SYNCING' | 'PENDING' | 'ERROR';
+
+function extractWhiteboardState(res: {
+  whiteboard?: StudyRoomWhiteboardState | null;
+  state?: StudyRoomWhiteboardState | null;
+}): StudyRoomWhiteboardState | null {
+  return res.whiteboard ?? res.state ?? null;
+}
+
+function mergeLocalAndServerElements(
+  serverElements: RoomWhiteboardElement[],
+  pendingUpserts: Map<string, RoomWhiteboardElement>,
+  pendingDeletes: Set<string>
+): RoomWhiteboardElement[] {
+  const map = new Map<string, RoomWhiteboardElement>();
+  const order: string[] = [];
+
+  for (const el of serverElements) {
+    if (!el?.id || pendingDeletes.has(el.id)) continue;
+    map.set(el.id, el);
+    order.push(el.id);
+  }
+  for (const [id, el] of pendingUpserts.entries()) {
+    if (pendingDeletes.has(id)) continue;
+    if (!map.has(id)) {
+      order.push(id);
+    }
+    map.set(id, el);
+  }
+  return order.map((id) => map.get(id)!).filter(Boolean);
+}
+
+function buildSmoothSvgPath(points: Array<{ x: number; y: number }>): string {
+  if (points.length === 0) return '';
+  if (points.length === 1) return `M ${points[0].x} ${points[0].y}`;
+  if (points.length === 2) {
+    return `M ${points[0].x} ${points[0].y} L ${points[1].x} ${points[1].y}`;
+  }
+  let d = `M ${points[0].x} ${points[0].y}`;
+  for (let i = 1; i < points.length - 1; i++) {
+    const midX = Math.round(((points[i].x + points[i + 1].x) / 2) * 10) / 10;
+    const midY = Math.round(((points[i].y + points[i + 1].y) / 2) * 10) / 10;
+    d += ` Q ${points[i].x} ${points[i].y} ${midX} ${midY}`;
+  }
+  const last = points[points.length - 1];
+  d += ` L ${last.x} ${last.y}`;
+  return d;
 }
 
 export function StudyRoomWhiteboard({
@@ -92,7 +143,8 @@ export function StudyRoomWhiteboard({
   onSendEphemeralStroke,
   onAskAiExplainOnBoard,
   externalSyncState,
-  externalCleared,
+  externalClearedNonce = 0,
+  onStateSynced,
 }: StudyRoomWhiteboardProps) {
   const { showToast } = useToast();
 
@@ -111,7 +163,8 @@ export function StudyRoomWhiteboard({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [undoStack, setUndoStack] = useState<RoomWhiteboardElement[][]>([]);
   const [redoStack, setRedoStack] = useState<RoomWhiteboardElement[][]>([]);
-  const [saving, setSaving] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<WhiteboardSyncStatus>('SYNCED');
+  const [syncErrorText, setSyncErrorText] = useState<string | null>(null);
 
   // Interactive drawing / dragging states
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -168,85 +221,257 @@ export function StudyRoomWhiteboard({
   const [loadingSnapshots, setLoadingSnapshots] = useState(false);
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
 
+  const elementsRef = useRef<RoomWhiteboardElement[]>(elements);
+  elementsRef.current = elements;
   const versionRef = useRef(version);
   versionRef.current = version;
   const aiLessonRef = useRef(aiLesson);
   aiLessonRef.current = aiLesson;
+  const panRef = useRef(pan);
+  panRef.current = pan;
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+
+  const pendingUpsertsRef = useRef<Map<string, RoomWhiteboardElement>>(new Map());
+  const pendingDeletesRef = useRef<Set<string>>(new Set());
+  const fullSyncPendingRef = useRef(false);
+  const inFlightRef = useRef(false);
+  const flushAgainRef = useRef(false);
+  const lastClearNonceRef = useRef(externalClearedNonce);
+
+  const makeElId = useCallback(
+    (prefix: string) =>
+      `${prefix}-${currentUserId.slice(0, 6)}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    [currentUserId]
+  );
+
+  // Sync if initialState roomId changes
+  useEffect(() => {
+    setElements(initialState.elementsJson || []);
+    elementsRef.current = initialState.elementsJson || [];
+    setAiLesson(initialState.aiBlocksJson || null);
+    setVersion(initialState.version || 1);
+    versionRef.current = initialState.version || 1;
+    pendingUpsertsRef.current.clear();
+    pendingDeletesRef.current.clear();
+    fullSyncPendingRef.current = false;
+    setSyncStatus('SYNCED');
+    setSyncErrorText(null);
+  }, [initialState.roomId]);
 
   // Apply incoming realtime state from other peers
   useEffect(() => {
     if (!externalSyncState) return;
-    if (externalSyncState.version > versionRef.current) {
-      setElements(externalSyncState.elementsJson || []);
-      setAiLesson(externalSyncState.aiBlocksJson || null);
-      if (externalSyncState.aiBlocksJson?.blocks?.length) {
-        setShowAiDock(true);
-        setAiVisibleCount(externalSyncState.aiBlocksJson.blocks.length);
-      }
-      setVersion(externalSyncState.version);
+    if (externalSyncState.version <= versionRef.current) return;
+
+    const merged = mergeLocalAndServerElements(
+      externalSyncState.elementsJson || [],
+      pendingUpsertsRef.current,
+      pendingDeletesRef.current
+    );
+    elementsRef.current = merged;
+    setElements(merged);
+    setAiLesson(externalSyncState.aiBlocksJson || null);
+    if (externalSyncState.aiBlocksJson?.blocks?.length) {
+      setShowAiDock(true);
+      setAiVisibleCount(externalSyncState.aiBlocksJson.blocks.length);
     }
+    versionRef.current = externalSyncState.version;
+    setVersion(externalSyncState.version);
   }, [externalSyncState]);
 
   useEffect(() => {
-    if (!externalCleared) return;
+    if (externalClearedNonce === lastClearNonceRef.current) return;
+    lastClearNonceRef.current = externalClearedNonce;
+    pendingUpsertsRef.current.clear();
+    pendingDeletesRef.current.clear();
+    fullSyncPendingRef.current = false;
+    elementsRef.current = [];
     setElements([]);
     setSelectedId(null);
-  }, [externalCleared]);
+    setUndoStack([]);
+    setRedoStack([]);
+    setAiLesson(null);
+    setShowAiDock(false);
+    setSyncStatus('SYNCED');
+    setSyncErrorText(null);
+  }, [externalClearedNonce]);
 
-  const persistElements = useCallback(
-    async (nextElements: RoomWhiteboardElement[], nextAiLesson: WhiteboardLesson | null = aiLessonRef.current) => {
-      setSaving(true);
+  const flushQueue = useCallback(
+    async (retryOnConflict = true) => {
+      if (inFlightRef.current) {
+        flushAgainRef.current = true;
+        return;
+      }
+
+      const hasFullSync = fullSyncPendingRef.current;
+      const hasUpserts = pendingUpsertsRef.current.size > 0;
+      const hasDeletes = pendingDeletesRef.current.size > 0;
+      if (!hasFullSync && !hasUpserts && !hasDeletes) {
+        setSyncStatus('SYNCED');
+        return;
+      }
+
+      inFlightRef.current = true;
+      setSyncStatus('SYNCING');
+      setSyncErrorText(null);
+
+      const batchUpserts = Array.from(pendingUpsertsRef.current.values());
+      const batchDeletes = Array.from(pendingDeletesRef.current.values());
+      const fullSnapshot = hasFullSync ? elementsRef.current : null;
+
+      pendingUpsertsRef.current.clear();
+      pendingDeletesRef.current.clear();
+      fullSyncPendingRef.current = false;
+
+      let hadError = false;
       try {
-        const res = await apiFetch<{ state: StudyRoomWhiteboardState }>(
-          `/api/study-rooms/${roomId}/whiteboard`,
-          {
-            method: 'PUT',
-            body: JSON.stringify({
-              baseVersion: versionRef.current,
-              elementsJson: nextElements,
-              aiBlocksJson: nextAiLesson,
-              viewportJson: { x: pan.x, y: pan.y, zoom },
-            }),
-          }
+        const res = await apiFetch<{
+          whiteboard?: StudyRoomWhiteboardState;
+          state?: StudyRoomWhiteboardState;
+        }>(`/api/study-rooms/${roomId}/whiteboard`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            baseVersion: versionRef.current,
+            ...(fullSnapshot !== null
+              ? { elementsJson: fullSnapshot }
+              : { upsertElements: batchUpserts, deleteIds: batchDeletes }),
+            aiBlocksJson: aiLessonRef.current,
+            viewportJson: { x: panRef.current.x, y: panRef.current.y, zoom: zoomRef.current },
+          }),
+        });
+
+        const wb = extractWhiteboardState(res);
+        if (!wb) {
+          throw new Error('Respuesta incompleta del servidor al guardar la pizarra.');
+        }
+
+        const merged = mergeLocalAndServerElements(
+          wb.elementsJson || [],
+          pendingUpsertsRef.current,
+          pendingDeletesRef.current
         );
-        setVersion(res.state.version);
+        elementsRef.current = merged;
+        setElements(merged);
+        versionRef.current = wb.version;
+        setVersion(wb.version);
+        onStateSynced?.(wb);
+        setSyncStatus(
+          pendingUpsertsRef.current.size > 0 || pendingDeletesRef.current.size > 0
+            ? 'PENDING'
+            : 'SYNCED'
+        );
       } catch (err) {
-        if (err instanceof ApiError && err.status === 409) {
-          // Resync automatically from authoritative server state
+        if (err instanceof ApiError && err.status === 409 && retryOnConflict) {
           try {
-            const fresh = await apiFetch<{ state: StudyRoomWhiteboardState }>(
-              `/api/study-rooms/${roomId}/whiteboard`
-            );
-            setElements(fresh.state.elementsJson || []);
-            setAiLesson(fresh.state.aiBlocksJson || null);
-            setVersion(fresh.state.version);
-            showToast('Pizarra sincronizada tras cambios simultáneos de otro participante.', 'info');
+            const freshRes = await apiFetch<{
+              whiteboard?: StudyRoomWhiteboardState | null;
+              state?: StudyRoomWhiteboardState | null;
+            }>(`/api/study-rooms/${roomId}/whiteboard`);
+            const freshWb = extractWhiteboardState(freshRes);
+            if (freshWb) {
+              versionRef.current = freshWb.version;
+              setVersion(freshWb.version);
+              setAiLesson(freshWb.aiBlocksJson || null);
+
+              // Re-queue current batch so local delta isn't lost on retry
+              if (fullSnapshot !== null) {
+                fullSyncPendingRef.current = true;
+              } else {
+                for (const u of batchUpserts) {
+                  if (!pendingUpsertsRef.current.has(u.id)) pendingUpsertsRef.current.set(u.id, u);
+                }
+                for (const d of batchDeletes) pendingDeletesRef.current.add(d);
+              }
+              const merged = mergeLocalAndServerElements(
+                freshWb.elementsJson || [],
+                pendingUpsertsRef.current,
+                pendingDeletesRef.current
+              );
+              elementsRef.current = merged;
+              setElements(merged);
+              onStateSynced?.(freshWb);
+              flushAgainRef.current = true;
+            }
           } catch {
-            showToast('Conflicto al sincronizar pizarra. Recarga el tablero.', 'error');
+            hadError = true;
+            setSyncStatus('ERROR');
+            setSyncErrorText('No se pudo resincronizar la pizarra.');
           }
         } else {
-          showToast(
-            err instanceof Error ? err.message : 'No se pudo guardar el cambio en la pizarra.',
-            'error'
+          // Put unsaved deltas back into queue so retry succeeds without data loss
+          if (fullSnapshot !== null) {
+            fullSyncPendingRef.current = true;
+          } else {
+            for (const u of batchUpserts) {
+              if (!pendingUpsertsRef.current.has(u.id)) pendingUpsertsRef.current.set(u.id, u);
+            }
+            for (const d of batchDeletes) pendingDeletesRef.current.add(d);
+          }
+          hadError = true;
+          setSyncStatus('ERROR');
+          setSyncErrorText(
+            err instanceof Error ? err.message : 'Error al sincronizar cambios con la sala.'
           );
         }
       } finally {
-        setSaving(false);
+        inFlightRef.current = false;
+        if (flushAgainRef.current) {
+          flushAgainRef.current = false;
+          void flushQueue(false);
+        } else if (
+          !hadError &&
+          pendingUpsertsRef.current.size === 0 &&
+          pendingDeletesRef.current.size === 0 &&
+          !fullSyncPendingRef.current
+        ) {
+          setSyncStatus('SYNCED');
+        }
       }
     },
-    [roomId, pan.x, pan.y, zoom, showToast]
+    [roomId, onStateSynced]
   );
 
-  const commitElements = useCallback(
-    (nextElements: RoomWhiteboardElement[], pushUndo = true) => {
+  const enqueueUpsert = useCallback(
+    (el: RoomWhiteboardElement, nextElements: RoomWhiteboardElement[], pushUndo = true) => {
       if (pushUndo) {
-        setUndoStack((prev) => [...prev.slice(-24), elements]);
+        setUndoStack((prev) => [...prev.slice(-24), elementsRef.current]);
         setRedoStack([]);
       }
+      elementsRef.current = nextElements;
       setElements(nextElements);
-      void persistElements(nextElements);
+      pendingDeletesRef.current.delete(el.id);
+      pendingUpsertsRef.current.set(el.id, el);
+      void flushQueue(true);
     },
-    [elements, persistElements]
+    [flushQueue]
+  );
+
+  const enqueueDelete = useCallback(
+    (deletedId: string, nextElements: RoomWhiteboardElement[], pushUndo = true) => {
+      if (pushUndo) {
+        setUndoStack((prev) => [...prev.slice(-24), elementsRef.current]);
+        setRedoStack([]);
+      }
+      elementsRef.current = nextElements;
+      setElements(nextElements);
+      pendingUpsertsRef.current.delete(deletedId);
+      pendingDeletesRef.current.add(deletedId);
+      void flushQueue(true);
+    },
+    [flushQueue]
+  );
+
+  const enqueueFullSnapshot = useCallback(
+    (nextElements: RoomWhiteboardElement[]) => {
+      elementsRef.current = nextElements;
+      setElements(nextElements);
+      pendingUpsertsRef.current.clear();
+      pendingDeletesRef.current.clear();
+      fullSyncPendingRef.current = true;
+      void flushQueue(true);
+    },
+    [flushQueue]
   );
 
   const toCanvasCoords = (clientX: number, clientY: number) => {
@@ -275,7 +500,7 @@ export function StudyRoomWhiteboard({
     }
 
     if (tool === 'pen') {
-      const strokeId = `pen-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const strokeId = makeElId('pen');
       setDraftPen({ id: strokeId, points: [pt] });
       onSendEphemeralStroke(strokeId, color, strokeWidth, [pt], false);
       return;
@@ -355,8 +580,14 @@ export function StudyRoomWhiteboard({
     }
 
     if (dragMove) {
+      const movedId = dragMove.id;
       setDragMove(null);
-      void persistElements(elements);
+      const moved = elementsRef.current.find((el) => el.id === movedId);
+      if (moved) {
+        const stamped = { ...moved, updatedAt: new Date().toISOString() };
+        const nextList = elementsRef.current.map((el) => (el.id === movedId ? stamped : el));
+        enqueueUpsert(stamped, nextList, false);
+      }
       return;
     }
 
@@ -377,7 +608,7 @@ export function StudyRoomWhiteboard({
           authorName: currentUserName,
           updatedAt: new Date().toISOString(),
         };
-        commitElements([...elements, newEl]);
+        enqueueUpsert(newEl, [...elementsRef.current, newEl]);
       }
       setDraftPen(null);
       return;
@@ -392,7 +623,7 @@ export function StudyRoomWhiteboard({
         const w = Math.abs(dx);
         const h = Math.abs(dy);
         const newEl: RoomWhiteboardElement = {
-          id: `${draftShape.type}-${Date.now()}`,
+          id: makeElId(draftShape.type),
           type: draftShape.type,
           x: draftShape.type === 'line' || draftShape.type === 'arrow' ? draftShape.startX : x,
           y: draftShape.type === 'line' || draftShape.type === 'arrow' ? draftShape.startY : y,
@@ -406,7 +637,7 @@ export function StudyRoomWhiteboard({
           authorName: currentUserName,
           updatedAt: new Date().toISOString(),
         };
-        commitElements([...elements, newEl]);
+        enqueueUpsert(newEl, [...elementsRef.current, newEl]);
       }
       setDraftShape(null);
     }
@@ -416,25 +647,24 @@ export function StudyRoomWhiteboard({
     if (!canEdit || undoStack.length === 0) return;
     const prev = undoStack[undoStack.length - 1];
     setUndoStack((s) => s.slice(0, -1));
-    setRedoStack((r) => [...r, elements]);
-    setElements(prev);
-    void persistElements(prev);
+    setRedoStack((r) => [...r, elementsRef.current]);
+    enqueueFullSnapshot(prev);
   };
 
   const handleRedo = () => {
     if (!canEdit || redoStack.length === 0) return;
     const next = redoStack[redoStack.length - 1];
     setRedoStack((r) => r.slice(0, -1));
-    setUndoStack((s) => [...s, elements]);
-    setElements(next);
-    void persistElements(next);
+    setUndoStack((s) => [...s, elementsRef.current]);
+    enqueueFullSnapshot(next);
   };
 
   const deleteSelected = () => {
     if (!canEdit || !selectedId) return;
-    const next = elements.filter((el) => el.id !== selectedId);
+    const idToDelete = selectedId;
+    const next = elementsRef.current.filter((el) => el.id !== idToDelete);
     setSelectedId(null);
-    commitElements(next);
+    enqueueDelete(idToDelete, next);
   };
 
   const loadSnapshots = async () => {
@@ -468,13 +698,22 @@ export function StudyRoomWhiteboard({
 
   const restoreSnapshot = async (snapId: string) => {
     try {
-      const res = await apiFetch<{ state: StudyRoomWhiteboardState }>(
-        `/api/study-rooms/${roomId}/whiteboard/snapshots/${snapId}/restore`,
-        { method: 'POST' }
-      );
-      setElements(res.state.elementsJson || []);
-      setAiLesson(res.state.aiBlocksJson || null);
-      setVersion(res.state.version);
+      const res = await apiFetch<{
+        whiteboard?: StudyRoomWhiteboardState;
+        state?: StudyRoomWhiteboardState;
+      }>(`/api/study-rooms/${roomId}/whiteboard/snapshots/${snapId}/restore`, { method: 'POST' });
+      const wb = extractWhiteboardState(res);
+      if (wb) {
+        pendingUpsertsRef.current.clear();
+        pendingDeletesRef.current.clear();
+        fullSyncPendingRef.current = false;
+        elementsRef.current = wb.elementsJson || [];
+        setElements(wb.elementsJson || []);
+        setAiLesson(wb.aiBlocksJson || null);
+        versionRef.current = wb.version;
+        setVersion(wb.version);
+        onStateSynced?.(wb);
+      }
       setSnapshotsOpen(false);
       showToast('Pizarra restaurada correctamente.', 'success');
     } catch (err) {
@@ -484,14 +723,30 @@ export function StudyRoomWhiteboard({
 
   const clearBoardConfirmed = async () => {
     try {
-      const res = await apiFetch<{ state: StudyRoomWhiteboardState }>(
-        `/api/study-rooms/${roomId}/whiteboard/clear`,
-        { method: 'POST', body: JSON.stringify({ clearAi: true }) }
-      );
+      const res = await apiFetch<{
+        whiteboard?: StudyRoomWhiteboardState;
+        state?: StudyRoomWhiteboardState;
+      }>(`/api/study-rooms/${roomId}/whiteboard/clear`, {
+        method: 'POST',
+        body: JSON.stringify({ clearAi: true }),
+      });
+      const wb = extractWhiteboardState(res);
+      pendingUpsertsRef.current.clear();
+      pendingDeletesRef.current.clear();
+      fullSyncPendingRef.current = false;
+      elementsRef.current = [];
       setElements([]);
+      setSelectedId(null);
+      setUndoStack([]);
+      setRedoStack([]);
       setAiLesson(null);
       setShowAiDock(false);
-      setVersion(res.state.version);
+      if (wb) {
+        versionRef.current = wb.version;
+        setVersion(wb.version);
+        onStateSynced?.(wb);
+      }
+      setSyncStatus('SYNCED');
       setConfirmClearOpen(false);
       showToast('Pizarra limpiada (se guardó copia automática en el historial).', 'success');
     } catch (err) {
@@ -503,7 +758,7 @@ export function StudyRoomWhiteboard({
     e.preventDefault();
     if (!textModal || !textModal.value.trim()) return;
     const newEl: RoomWhiteboardElement = {
-      id: `${textModal.mode}-${Date.now()}`,
+      id: makeElId(textModal.mode),
       type: textModal.mode,
       x: textModal.x,
       y: textModal.y,
@@ -516,7 +771,7 @@ export function StudyRoomWhiteboard({
       authorName: currentUserName,
       updatedAt: new Date().toISOString(),
     };
-    commitElements([...elements, newEl]);
+    enqueueUpsert(newEl, [...elementsRef.current, newEl]);
     setTextModal(null);
   };
 
@@ -530,7 +785,7 @@ export function StudyRoomWhiteboard({
     const headers = lines[0];
     const rows = lines.slice(1);
     const newEl: RoomWhiteboardElement = {
-      id: `table-${Date.now()}`,
+      id: makeElId('table'),
       type: 'table',
       x: 120,
       y: 120,
@@ -540,7 +795,7 @@ export function StudyRoomWhiteboard({
       authorName: currentUserName,
       updatedAt: new Date().toISOString(),
     };
-    commitElements([...elements, newEl]);
+    enqueueUpsert(newEl, [...elementsRef.current, newEl]);
     setTableModalOpen(false);
   };
 
@@ -552,7 +807,7 @@ export function StudyRoomWhiteboard({
       return;
     }
     const newEl: RoomWhiteboardElement = {
-      id: `image-${Date.now()}`,
+      id: makeElId('image'),
       type: 'image',
       x: 140,
       y: 140,
@@ -563,7 +818,7 @@ export function StudyRoomWhiteboard({
       authorName: currentUserName,
       updatedAt: new Date().toISOString(),
     };
-    commitElements([...elements, newEl]);
+    enqueueUpsert(newEl, [...elementsRef.current, newEl]);
     setImageModalOpen(false);
     setImageUrlInput('');
   };
@@ -582,7 +837,7 @@ export function StudyRoomWhiteboard({
       showToast('Introduce puntos válidos con formato x,y.', 'error');
       return;
     }
-    const id = `chart-${Date.now()}`;
+    const id = makeElId('chart');
     const block: Extract<WhiteboardBlock, { type: 'chart' }> = {
       id,
       type: 'chart',
@@ -593,7 +848,7 @@ export function StudyRoomWhiteboard({
       points: pts,
     };
     const newEl: RoomWhiteboardElement = {
-      id: `chart-${Date.now()}`,
+      id,
       type: 'chart',
       x: 110,
       y: 110,
@@ -603,7 +858,7 @@ export function StudyRoomWhiteboard({
       authorName: currentUserName,
       updatedAt: new Date().toISOString(),
     };
-    commitElements([...elements, newEl]);
+    enqueueUpsert(newEl, [...elementsRef.current, newEl]);
     setChartModalOpen(false);
   };
 
@@ -619,7 +874,7 @@ export function StudyRoomWhiteboard({
     }
     const nodes = labels.map((label, idx) => ({ id: `n${idx}`, label }));
     const edges = labels.slice(0, -1).map((_, idx) => ({ from: `n${idx}`, to: `n${idx + 1}` }));
-    const id = `diagram-${Date.now()}`;
+    const id = makeElId('diagram');
     const block: Extract<WhiteboardBlock, { type: 'diagram' }> = {
       id,
       type: 'diagram',
@@ -628,7 +883,7 @@ export function StudyRoomWhiteboard({
       edges,
     };
     const newEl: RoomWhiteboardElement = {
-      id: `diagram-${Date.now()}`,
+      id,
       type: 'diagram',
       x: 110,
       y: 120,
@@ -638,7 +893,7 @@ export function StudyRoomWhiteboard({
       authorName: currentUserName,
       updatedAt: new Date().toISOString(),
     };
-    commitElements([...elements, newEl]);
+    enqueueUpsert(newEl, [...elementsRef.current, newEl]);
     setDiagramModalOpen(false);
   };
 
@@ -668,8 +923,53 @@ export function StudyRoomWhiteboard({
 
   const visibleCursors = Object.values(remoteCursors);
 
+  useEffect(() => {
+    if (!canEdit) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)
+      ) {
+        return;
+      }
+      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedId) {
+        e.preventDefault();
+        deleteSelected();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        handleRedo();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [canEdit, selectedId, deleteSelected, handleUndo, handleRedo]);
+
   return (
-    <div className="flex flex-col h-full min-h-[460px] rounded-3xl glass-panel overflow-hidden border border-slate-200/80 dark:border-slate-700/80">
+    <>
+    <FocusExpandable
+      title="Pizarra colaborativa"
+      subtitle={
+        canEdit
+          ? 'Edición compartida en tiempo real · Ctrl+Z deshacer · Supr borrar selección'
+          : 'Modo solo lectura en directo'
+      }
+      mode="workspace"
+      maxWidthClass="max-w-[96vw]"
+      className="h-full"
+    >
+      {({ isFocused, toggleFocus }) => (
+    <div
+      className={`flex flex-col rounded-3xl glass-panel overflow-hidden border border-slate-200/80 dark:border-slate-700/80 ${
+        isFocused ? 'min-h-[calc(100vh-11rem)] h-full' : 'h-full min-h-[460px]'
+      }`}
+    >
       {/* Top Toolbar */}
       <div className="border-b border-slate-200/70 dark:border-white/10 bg-white/75 dark:bg-slate-950/60 px-3 py-2 flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1">
@@ -865,6 +1165,13 @@ export function StudyRoomWhiteboard({
               <span className="hidden md:inline">Limpiar</span>
             </button>
           )}
+
+          <FocusTriggerButton
+            isFocused={isFocused}
+            onClick={toggleFocus}
+            label="Ampliar"
+            exitLabel="Reducir"
+          />
         </div>
       </div>
 
@@ -885,7 +1192,25 @@ export function StudyRoomWhiteboard({
           )}
           <span>·</span>
           <span className="font-mono tabular-nums">v{version}</span>
-          {saving && <span className="text-blue-600 dark:text-blue-400">· Sincronizando…</span>}
+          {syncStatus === 'SYNCING' && (
+            <span className="text-blue-600 dark:text-blue-400">· Sincronizando…</span>
+          )}
+          {syncStatus === 'SYNCED' && (
+            <span className="text-emerald-600 dark:text-emerald-400">· Sincronizado</span>
+          )}
+          {syncStatus === 'PENDING' && (
+            <span className="text-amber-600 dark:text-amber-400">· Cambios pendientes</span>
+          )}
+          {syncStatus === 'ERROR' && (
+            <button
+              type="button"
+              onClick={() => void flushQueue(true)}
+              className="text-red-600 dark:text-red-400 hover:underline font-medium"
+              title={syncErrorText || undefined}
+            >
+              · Error de sincronización · Reintentar
+            </button>
+          )}
         </div>
         <div className="flex items-center gap-2 font-mono tabular-nums">
           <span>{elements.length} elementos</span>
@@ -940,9 +1265,7 @@ export function StudyRoomWhiteboard({
                 const isSelected = el.id === selectedId;
                 const sw = el.strokeWidth || 3;
                 if (el.type === 'pen' && el.points && el.points.length > 1) {
-                  const d = el.points
-                    .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${p.x} ${p.y}`)
-                    .join(' ');
+                  const d = buildSmoothSvgPath(el.points);
                   return (
                     <path
                       key={el.id}
@@ -1075,7 +1398,7 @@ export function StudyRoomWhiteboard({
               {/* Ephemeral remote strokes being drawn right now */}
               {Object.values(ephemeralStrokes).map((st) => {
                 if (st.points.length < 2) return null;
-                const d = st.points.map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${p.x} ${p.y}`).join(' ');
+                const d = buildSmoothSvgPath(st.points);
                 return (
                   <path
                     key={st.strokeId}
@@ -1093,7 +1416,7 @@ export function StudyRoomWhiteboard({
               {/* Local Draft Pen */}
               {draftPen && draftPen.points.length > 1 && (
                 <path
-                  d={draftPen.points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x} ${p.y}`).join(' ')}
+                  d={buildSmoothSvgPath(draftPen.points)}
                   fill="none"
                   stroke={color}
                   strokeWidth={strokeWidth}
@@ -1251,7 +1574,7 @@ export function StudyRoomWhiteboard({
               <div
                 key={cursor.userId}
                 style={{ left: cursor.x, top: cursor.y }}
-                className="absolute pointer-events-none z-20 -translate-x-1 -translate-y-1 transition-all duration-75"
+                className="absolute pointer-events-none z-20 -translate-x-1 -translate-y-1 transition-all motion-reduce:transition-none duration-75"
               >
                 <div className="w-3 h-3 rounded-full bg-blue-600 ring-2 ring-white dark:ring-slate-900 shadow-xs" />
                 <span className="mt-0.5 inline-block rounded-md bg-slate-900/85 dark:bg-blue-600 px-1.5 py-0.5 text-[10px] font-medium text-white whitespace-nowrap shadow-xs">
@@ -1292,6 +1615,9 @@ export function StudyRoomWhiteboard({
           </div>
         )}
       </div>
+    </div>
+      )}
+    </FocusExpandable>
 
       {/* Text / Sticky / Formula Modal */}
       <Modal
@@ -1545,6 +1871,6 @@ export function StudyRoomWhiteboard({
           </div>
         </div>
       </Modal>
-    </div>
+    </>
   );
 }

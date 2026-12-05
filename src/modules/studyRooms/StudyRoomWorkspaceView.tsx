@@ -50,6 +50,30 @@ import type {
   WhiteboardEditMode,
 } from '../../types/studyRooms.ts';
 
+function parseRealtimeWhiteboardPayload(
+  p: Record<string, unknown>
+): StudyRoomWhiteboardState | null {
+  if (p.state && typeof p.state === 'object') {
+    return p.state as StudyRoomWhiteboardState;
+  }
+  if (typeof p.version === 'number' && Array.isArray(p.elementsJson)) {
+    return {
+      roomId: String(p.roomId || ''),
+      version: p.version,
+      elementsJson: p.elementsJson as StudyRoomWhiteboardState['elementsJson'],
+      aiBlocksJson: (p.aiBlocksJson as StudyRoomWhiteboardState['aiBlocksJson']) ?? null,
+      viewportJson: (p.viewportJson as StudyRoomWhiteboardState['viewportJson']) || {
+        x: 0,
+        y: 0,
+        zoom: 1,
+      },
+      updatedBy: p.updatedBy ? String(p.updatedBy) : null,
+      updatedAt: typeof p.updatedAt === 'string' ? p.updatedAt : new Date().toISOString(),
+    };
+  }
+  return null;
+}
+
 interface RoomHydrationResponse {
   room: StudyRoomSummary;
   members: RoomPublicMember[];
@@ -84,7 +108,7 @@ export function StudyRoomWorkspaceView({ roomId, onExitToLobby }: StudyRoomWorks
   const [data, setData] = useState<RoomHydrationResponse | null>(null);
   const [hasMoreMessages, setHasMoreMessages] = useState(true);
 
-  // Desktop center/side tabs vs Mobile bottom switcher
+  // Desktop center/side tabs vs Mobile bottom switcher (Screen sharing intentionally omitted)
   const [desktopCenterTab, setDesktopCenterTab] = useState<'whiteboard' | 'tools'>('whiteboard');
   const [toolsSubTab, setToolsSubTab] = useState<'materials' | 'challenges' | 'tasks'>('materials');
   const [sideTab, setSideTab] = useState<'chat' | 'ai' | 'members'>('chat');
@@ -98,7 +122,13 @@ export function StudyRoomWorkspaceView({ roomId, onExitToLobby }: StudyRoomWorks
 
   // External realtime whiteboard sync state
   const [wbSyncState, setWbSyncState] = useState<StudyRoomWhiteboardState | null>(null);
-  const [wbClearedSignal, setWbClearedSignal] = useState(false);
+  const [wbClearedNonce, setWbClearedNonce] = useState(0);
+  const [peerAiStatus, setPeerAiStatus] = useState<{
+    status: string;
+    detail?: string;
+    requesterName?: string;
+  } | null>(null);
+  const [peerAiStreamingText, setPeerAiStreamingText] = useState('');
 
   // Modals
   const [inviteOpen, setInviteOpen] = useState(false);
@@ -231,14 +261,73 @@ export function StudyRoomWorkspaceView({ roomId, onExitToLobby }: StudyRoomWorks
           break;
         }
         case 'room:wb:update': {
-          const state = p.state as StudyRoomWhiteboardState | undefined;
-          if (state) setWbSyncState(state);
+          const state = parseRealtimeWhiteboardPayload(p);
+          if (state) {
+            setWbSyncState(state);
+            setData((prev) => (prev ? { ...prev, whiteboard: state } : prev));
+          }
           break;
         }
         case 'room:wb:cleared': {
-          setWbClearedSignal((v) => !v);
-          const state = p.state as StudyRoomWhiteboardState | undefined;
-          if (state) setWbSyncState(state);
+          setWbClearedNonce((n) => n + 1);
+          const state = parseRealtimeWhiteboardPayload(p);
+          if (state) {
+            setWbSyncState(state);
+            setData((prev) => (prev ? { ...prev, whiteboard: state } : prev));
+          }
+          break;
+        }
+        case 'room:ai:user_message': {
+          const msg = p.message as StudyRoomAIMessageItem | undefined;
+          if (!msg) break;
+          setData((prev) => {
+            if (!prev) return prev;
+            if (prev.aiMessages.some((m) => m.id === msg.id)) return prev;
+            return { ...prev, aiMessages: [...prev.aiMessages, msg] };
+          });
+          break;
+        }
+        case 'room:ai:status': {
+          const requesterId = String(p.requesterUserId || '');
+          if (requesterId && requesterId === profile?.id) break;
+          setPeerAiStatus({
+            status: String(p.status || 'PROCESSING'),
+            detail: typeof p.detail === 'string' ? p.detail : undefined,
+            requesterName: typeof p.requesterName === 'string' ? p.requesterName : undefined,
+          });
+          break;
+        }
+        case 'room:ai:delta': {
+          const delta = typeof p.delta === 'string' ? p.delta : '';
+          if (delta) {
+            setPeerAiStreamingText((prev) => prev + delta);
+          }
+          break;
+        }
+        case 'room:ai:done': {
+          setPeerAiStatus(null);
+          setPeerAiStreamingText('');
+          const msg = p.message as StudyRoomAIMessageItem | undefined;
+          if (msg) {
+            setData((prev) => {
+              if (!prev) return prev;
+              if (prev.aiMessages.some((m) => m.id === msg.id)) return prev;
+              return { ...prev, aiMessages: [...prev.aiMessages, msg] };
+            });
+          } else {
+            void apiFetch<{ messages: StudyRoomAIMessageItem[] }>(
+              `/api/study-rooms/${roomId}/ai/messages`
+            )
+              .then((r) => {
+                setData((prev) => (prev ? { ...prev, aiMessages: r.messages || [] } : prev));
+              })
+              .catch(() => {});
+          }
+          break;
+        }
+        case 'room:ai:error': {
+          setPeerAiStatus(null);
+          setPeerAiStreamingText('');
           break;
         }
         case 'room:ai:message': {
@@ -293,13 +382,32 @@ export function StudyRoomWorkspaceView({ roomId, onExitToLobby }: StudyRoomWorks
           break;
       }
     },
-    [roomId, hydrateRoom, onExitToLobby, showToast]
+    [roomId, profile?.id, hydrateRoom, onExitToLobby, showToast]
   );
+
+  const refreshWhiteboardFromServer = useCallback(async () => {
+    try {
+      const res = await apiFetch<{
+        whiteboard?: StudyRoomWhiteboardState | null;
+        state?: StudyRoomWhiteboardState | null;
+      }>(`/api/study-rooms/${roomId}/whiteboard`);
+      const wb = res.whiteboard ?? res.state ?? null;
+      if (wb) {
+        setWbSyncState(wb);
+        setData((prev) => (prev ? { ...prev, whiteboard: wb } : prev));
+      }
+    } catch {
+      // silent reconnect refresh
+    }
+  }, [roomId]);
 
   const realtime = useRoomRealtime({
     roomId,
     currentUserId: profile?.id || '',
     onEvent: handleRealtimeEvent,
+    onReconnected: () => {
+      void refreshWhiteboardFromServer();
+    },
   });
 
   const activeMembers = useMemo(
@@ -549,6 +657,8 @@ export function StudyRoomWorkspaceView({ roomId, onExitToLobby }: StudyRoomWorks
         void hydrateRoom();
       }}
       forcedAiIntentRequest={forcedAiIntentRequest}
+      peerAiStatus={peerAiStatus}
+      peerAiStreamingText={peerAiStreamingText}
     />
   );
 
@@ -824,26 +934,60 @@ export function StudyRoomWorkspaceView({ roomId, onExitToLobby }: StudyRoomWorks
         </div>
       </header>
 
-      {/* Voice Audio Bar */}
+      {/* Voice Audio Bar (persists globally via VoiceCallContext) */}
       <StudyRoomVoiceBar
         roomId={roomId}
+        roomName={room.name}
+        subjectLabel={room.subjectLabel}
         currentUserId={profile.id}
         allowVoice={room.allowVoice}
         voiceMutedByMod={Boolean(myMember?.voiceMutedByMod)}
         realtimeConnected={realtime.status === 'CONNECTED'}
         voicePeers={voicePeers}
-        sendWebRtcSignal={realtime.sendWebRtcSignal}
-        registerSignalHandler={registerSignalHandler}
       />
 
-      {/* DESKTOP COLLABORATIVE WORKSPACE */}
-      <div className="hidden lg:grid lg:grid-cols-12 gap-4 items-start">
+      {/* Mobile Workspace Tabs (5 clean tabs) */}
+      <div className="lg:hidden grid grid-cols-5 gap-1 rounded-2xl glass-control p-1">
+        {[
+          { id: 'whiteboard' as const, label: 'Pizarra', icon: <Presentation className="w-4 h-4" /> },
+          { id: 'chat' as const, label: 'Chat', icon: <MessageSquare className="w-4 h-4" /> },
+          { id: 'ai' as const, label: 'IA', icon: <Sparkles className="w-4 h-4" /> },
+          { id: 'tools' as const, label: 'Extras', icon: <FolderOpen className="w-4 h-4" /> },
+          { id: 'members' as const, label: 'Grupo', icon: <Users className="w-4 h-4" /> },
+        ].map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            onClick={() => {
+              setMobileTab(item.id);
+              if (item.id === 'chat' || item.id === 'ai') setSideTab(item.id);
+              if (item.id === 'whiteboard' || item.id === 'tools') {
+                setDesktopCenterTab(item.id);
+              }
+            }}
+            className={`relative flex flex-col items-center justify-center gap-1 rounded-xl py-2 min-h-[46px] text-[11px] font-medium transition-colors ${
+              mobileTab === item.id
+                ? 'bg-slate-900 text-white dark:bg-blue-600'
+                : 'text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            {item.icon}
+            <span>{item.label}</span>
+          </button>
+        ))}
+      </div>
+
+      {/* UNIFIED SINGLE-MOUNT COLLABORATIVE WORKSPACE */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         {/* Main Collaborative Stage (Whiteboard + Tools) */}
         <div className="lg:col-span-8 space-y-3">
-          <div className="inline-flex rounded-2xl glass-control p-1 gap-1">
+          <div className="hidden lg:inline-flex rounded-2xl glass-control p-1 gap-1">
             <button
               type="button"
-              onClick={() => setDesktopCenterTab('whiteboard')}
+              onClick={() => {
+                setDesktopCenterTab('whiteboard');
+                setMobileTab('whiteboard');
+              }}
               className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition-colors ${
                 desktopCenterTab === 'whiteboard'
                   ? 'bg-slate-900 text-white dark:bg-blue-600'
@@ -856,7 +1000,10 @@ export function StudyRoomWorkspaceView({ roomId, onExitToLobby }: StudyRoomWorks
 
             <button
               type="button"
-              onClick={() => setDesktopCenterTab('tools')}
+              onClick={() => {
+                setDesktopCenterTab('tools');
+                setMobileTab('tools');
+              }}
               className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition-colors ${
                 desktopCenterTab === 'tools'
                   ? 'bg-slate-900 text-white dark:bg-blue-600'
@@ -868,7 +1015,11 @@ export function StudyRoomWorkspaceView({ roomId, onExitToLobby }: StudyRoomWorks
             </button>
           </div>
 
-          {desktopCenterTab === 'whiteboard' ? (
+          <div
+            className={`${mobileTab === 'whiteboard' ? 'block' : 'hidden'} ${
+              desktopCenterTab === 'whiteboard' ? 'lg:block' : 'lg:hidden'
+            }`}
+          >
             <StudyRoomWhiteboard
               roomId={roomId}
               currentUserId={profile.id}
@@ -883,12 +1034,22 @@ export function StudyRoomWorkspaceView({ roomId, onExitToLobby }: StudyRoomWorks
               onSendEphemeralStroke={realtime.sendEphemeralStroke}
               onAskAiExplainOnBoard={() => {
                 setSideTab('ai');
+                setMobileTab('ai');
                 setForcedAiIntentRequest({ intent: 'WHITEBOARD', nonce: Date.now() });
               }}
               externalSyncState={wbSyncState}
-              externalCleared={wbClearedSignal}
+              externalClearedNonce={wbClearedNonce}
+              onStateSynced={(syncedWb) =>
+                setData((prev) => (prev ? { ...prev, whiteboard: syncedWb } : prev))
+              }
             />
-          ) : (
+          </div>
+
+          <div
+            className={`${mobileTab === 'tools' ? 'block' : 'hidden'} ${
+              desktopCenterTab === 'tools' ? 'lg:block' : 'lg:hidden'
+            }`}
+          >
             <StudyRoomToolsDrawer
               roomId={roomId}
               currentUserId={profile.id}
@@ -906,18 +1067,19 @@ export function StudyRoomWorkspaceView({ roomId, onExitToLobby }: StudyRoomWorks
               onRefreshRoom={hydrateRoom}
               onAskAiAboutMaterial={() => {
                 setSideTab('ai');
+                setMobileTab('ai');
                 setForcedAiIntentRequest({ intent: 'TUTOR', nonce: Date.now() });
               }}
               onReportTarget={(tt, id, label) =>
                 setReportModal({ targetType: tt, targetId: id, label })
               }
             />
-          )}
+          </div>
         </div>
 
         {/* Right Side Panel (Chat / AI / Participants) */}
-        <div className="lg:col-span-4 space-y-3 h-[640px] flex flex-col">
-          <div className="flex items-center justify-end gap-1.5">
+        <div className="lg:col-span-4 space-y-3 lg:h-[640px] flex flex-col">
+          <div className="hidden lg:flex items-center justify-end gap-1.5">
             <button
               type="button"
               onClick={() => setSideTab((prev) => (prev === 'members' ? 'chat' : 'members'))}
@@ -932,96 +1094,22 @@ export function StudyRoomWorkspaceView({ roomId, onExitToLobby }: StudyRoomWorks
             </button>
           </div>
 
-          <div className="flex-1 min-h-0">
-            {sideTab === 'members' ? membersPanelNode : chatTabsNode}
+          <div
+            className={`${
+              mobileTab === 'chat' || mobileTab === 'ai' ? 'block h-[520px]' : 'hidden'
+            } ${sideTab !== 'members' ? 'lg:block lg:flex-1 lg:min-h-0' : 'lg:hidden'}`}
+          >
+            {chatTabsNode}
+          </div>
+
+          <div
+            className={`${mobileTab === 'members' ? 'block' : 'hidden'} ${
+              sideTab === 'members' ? 'lg:block lg:flex-1 lg:min-h-0' : 'lg:hidden'
+            }`}
+          >
+            {membersPanelNode}
           </div>
         </div>
-      </div>
-
-      {/* MOBILE PURPOSE-BUILT THUMB-FIRST WORKSPACE */}
-      <div className="lg:hidden space-y-3">
-        <div className="grid grid-cols-5 gap-1 rounded-2xl glass-control p-1">
-          {[
-            { id: 'whiteboard' as const, label: 'Pizarra', icon: <Presentation className="w-4 h-4" /> },
-            { id: 'chat' as const, label: 'Chat', icon: <MessageSquare className="w-4 h-4" /> },
-            { id: 'ai' as const, label: 'IA', icon: <Sparkles className="w-4 h-4" /> },
-            { id: 'tools' as const, label: 'Extras', icon: <FolderOpen className="w-4 h-4" /> },
-            { id: 'members' as const, label: 'Grupo', icon: <Users className="w-4 h-4" /> },
-          ].map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => {
-                setMobileTab(item.id);
-                if (item.id === 'chat' || item.id === 'ai') setSideTab(item.id);
-              }}
-              className={`flex flex-col items-center justify-center gap-1 rounded-xl py-2 min-h-[46px] text-[11px] font-medium transition-colors ${
-                mobileTab === item.id
-                  ? 'bg-slate-900 text-white dark:bg-blue-600'
-                  : 'text-slate-600 dark:text-slate-300'
-              }`}
-            >
-              {item.icon}
-              <span>{item.label}</span>
-            </button>
-          ))}
-        </div>
-
-        {mobileTab === 'whiteboard' && (
-          <StudyRoomWhiteboard
-            roomId={roomId}
-            currentUserId={profile.id}
-            currentUserName={profile.displayName}
-            canEdit={canEditWhiteboard}
-            isHostOrMod={isHostOrMod}
-            whiteboardEditMode={room.whiteboardEditMode}
-            initialState={whiteboard}
-            remoteCursors={realtime.remoteCursors}
-            ephemeralStrokes={realtime.ephemeralStrokes}
-            onSendCursor={realtime.sendCursor}
-            onSendEphemeralStroke={realtime.sendEphemeralStroke}
-            onAskAiExplainOnBoard={() => {
-              setMobileTab('ai');
-              setSideTab('ai');
-              setForcedAiIntentRequest({ intent: 'WHITEBOARD', nonce: Date.now() });
-            }}
-            externalSyncState={wbSyncState}
-            externalCleared={wbClearedSignal}
-          />
-        )}
-
-        {(mobileTab === 'chat' || mobileTab === 'ai') && (
-          <div className="h-[520px]">{chatTabsNode}</div>
-        )}
-
-        {mobileTab === 'tools' && (
-          <StudyRoomToolsDrawer
-            roomId={roomId}
-            currentUserId={profile.id}
-            isHostOrMod={isHostOrMod}
-            allowChallenges={room.allowChallenges}
-            allowParticipantMaterials={room.allowParticipantMaterials}
-            allowParticipantTasks={room.allowParticipantTasks}
-            members={members}
-            materials={materials}
-            challenges={challenges}
-            tasks={tasks}
-            timer={timer}
-            activeSubTab={toolsSubTab}
-            onSwitchSubTab={setToolsSubTab}
-            onRefreshRoom={hydrateRoom}
-            onAskAiAboutMaterial={() => {
-              setMobileTab('ai');
-              setSideTab('ai');
-              setForcedAiIntentRequest({ intent: 'TUTOR', nonce: Date.now() });
-            }}
-            onReportTarget={(tt, id, label) =>
-              setReportModal({ targetType: tt, targetId: id, label })
-            }
-          />
-        )}
-
-        {mobileTab === 'members' && membersPanelNode}
       </div>
 
       {/* Invite Friends & Codes Modal */}

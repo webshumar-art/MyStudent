@@ -25,19 +25,187 @@ import { requireAuth, requireOnboarded, type AuthRequest } from '../middleware/a
 import { awardXpAndEvaluate } from '../services/gamification.ts';
 import { signAttachmentUrlIfNeeded } from '../services/growth.ts';
 import { broadcastToUsers } from '../services/realtime.ts';
+import { getSmartStudySchemaStatus } from '../services/smartStudySchema.ts';
 
 const router = Router();
 router.use(requireAuth, requireOnboarded);
+
+function sanitizeSubjectTopics(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const clean = String(item || '').trim().slice(0, 140);
+    if (!clean || seen.has(clean.toLowerCase())) continue;
+    seen.add(clean.toLowerCase());
+    out.push(clean);
+    if (out.length >= 40) break;
+  }
+  return out;
+}
+
+function sanitizeChecklistItems(raw: unknown): Array<{ id: string; title: string; done: boolean }> {
+  if (!Array.isArray(raw)) return [];
+  const out: Array<{ id: string; title: string; done: boolean }> = [];
+  for (let i = 0; i < raw.length && out.length < 40; i++) {
+    const item = raw[i] as { id?: unknown; title?: unknown; done?: unknown } | string;
+    if (typeof item === 'string') {
+      const t = item.trim().slice(0, 160);
+      if (t) out.push({ id: `item-${i}-${Date.now()}`, title: t, done: false });
+      continue;
+    }
+    if (item && typeof item === 'object') {
+      const t = String(item.title || '').trim().slice(0, 160);
+      if (!t) continue;
+      out.push({
+        id: String(item.id || `item-${i}-${Date.now()}`).slice(0, 64),
+        title: t,
+        done: Boolean(item.done),
+      });
+    }
+  }
+  return out;
+}
+
+async function selectSubjectsSafe(userId: string) {
+  const schema = await getSmartStudySchemaStatus();
+  if (schema.academicV2) {
+    return db.select().from(subjects).where(eq(subjects.userId, userId)).orderBy(subjects.name);
+  }
+  const rows = await db
+    .select({
+      id: subjects.id,
+      userId: subjects.userId,
+      classId: subjects.classId,
+      name: subjects.name,
+      color: subjects.color,
+      teacher: subjects.teacher,
+      classroom: subjects.classroom,
+      description: subjects.description,
+      createdAt: subjects.createdAt,
+      updatedAt: subjects.updatedAt,
+    })
+    .from(subjects)
+    .where(eq(subjects.userId, userId))
+    .orderBy(subjects.name);
+  return rows.map((r) => ({ ...r, topicsJson: [] as string[] }));
+}
+
+async function selectTasksSafe(userId: string) {
+  const schema = await getSmartStudySchemaStatus();
+  if (schema.academicV2) {
+    return db.select().from(tasks).where(eq(tasks.userId, userId)).orderBy(desc(tasks.createdAt));
+  }
+  const rows = await db
+    .select({
+      id: tasks.id,
+      userId: tasks.userId,
+      subjectId: tasks.subjectId,
+      title: tasks.title,
+      description: tasks.description,
+      dueDate: tasks.dueDate,
+      priority: tasks.priority,
+      status: tasks.status,
+      completedAt: tasks.completedAt,
+      xpAwarded: tasks.xpAwarded,
+      createdAt: tasks.createdAt,
+      updatedAt: tasks.updatedAt,
+    })
+    .from(tasks)
+    .where(eq(tasks.userId, userId))
+    .orderBy(desc(tasks.createdAt));
+  return rows.map((r) => ({ ...r, subtasksJson: [] as Array<{ id: string; title: string; done: boolean }> }));
+}
+
+async function selectExamsSafe(userId: string) {
+  const schema = await getSmartStudySchemaStatus();
+  if (schema.academicV2) {
+    return db.select().from(exams).where(eq(exams.userId, userId)).orderBy(exams.examDate);
+  }
+  const rows = await db
+    .select({
+      id: exams.id,
+      userId: exams.userId,
+      subjectId: exams.subjectId,
+      title: exams.title,
+      examDate: exams.examDate,
+      examTime: exams.examTime,
+      description: exams.description,
+      syllabus: exams.syllabus,
+      prepStatus: exams.prepStatus,
+      createdAt: exams.createdAt,
+      updatedAt: exams.updatedAt,
+    })
+    .from(exams)
+    .where(eq(exams.userId, userId))
+    .orderBy(exams.examDate);
+  return rows.map((r) => ({
+    ...r,
+    topicsJson: [] as Array<{ id: string; title: string; done: boolean }>,
+    linkedGradeId: null as string | null,
+  }));
+}
+
+async function selectNotesSafe(userId: string) {
+  const schema = await getSmartStudySchemaStatus();
+  if (schema.academicV2 && schema.notesExtended) {
+    return db.select().from(notes).where(eq(notes.userId, userId)).orderBy(desc(notes.updatedAt));
+  }
+  if (schema.notesExtended) {
+    const rows = await db
+      .select({
+        id: notes.id,
+        userId: notes.userId,
+        subjectId: notes.subjectId,
+        title: notes.title,
+        content: notes.content,
+        category: notes.category,
+        attachmentUrl: notes.attachmentUrl,
+        attachmentName: notes.attachmentName,
+        topicTags: notes.topicTags,
+        learnedDate: notes.learnedDate,
+        attachmentsJson: notes.attachmentsJson,
+        visibility: notes.visibility,
+        createdAt: notes.createdAt,
+        updatedAt: notes.updatedAt,
+      })
+      .from(notes)
+      .where(eq(notes.userId, userId))
+      .orderBy(desc(notes.updatedAt));
+    return rows.map((r) => ({ ...r, summary: '', studyStatus: 'RAW' }));
+  }
+  const rows = await db
+    .select({
+      id: notes.id,
+      userId: notes.userId,
+      subjectId: notes.subjectId,
+      title: notes.title,
+      content: notes.content,
+      category: notes.category,
+      attachmentUrl: notes.attachmentUrl,
+      attachmentName: notes.attachmentName,
+      visibility: notes.visibility,
+      createdAt: notes.createdAt,
+      updatedAt: notes.updatedAt,
+    })
+    .from(notes)
+    .where(eq(notes.userId, userId))
+    .orderBy(desc(notes.updatedAt));
+  return rows.map((r) => ({
+    ...r,
+    summary: '',
+    studyStatus: 'RAW',
+    topicTags: [] as string[],
+    learnedDate: null as string | null,
+    attachmentsJson: [] as Array<{ url: string; name: string; mimeType?: string }>,
+  }));
+}
 
 // ==================== SUBJECTS ====================
 router.get('/subjects', async (req: AuthRequest, res) => {
   try {
     const userId = req.profile!.id;
-    const rows = await db
-      .select()
-      .from(subjects)
-      .where(eq(subjects.userId, userId))
-      .orderBy(subjects.name);
+    const rows = await selectSubjectsSafe(userId);
     res.json({ subjects: rows });
   } catch (error) {
     console.error('GET /subjects error:', error);
@@ -82,16 +250,34 @@ router.post('/subjects', async (req: AuthRequest, res) => {
     const teacher = String(req.body.teacher || '').trim();
     const classroom = String(req.body.classroom || '').trim();
     const description = String(req.body.description || '').trim();
+    const topicsJson = sanitizeSubjectTopics(req.body.topicsJson);
 
     if (!name) {
       return res.status(400).json({ error: 'El nombre de la asignatura es obligatorio.' });
     }
 
-    const [created] = await db
-      .insert(subjects)
-      .values({ userId, name, color, teacher, classroom, description })
-      .returning();
-    res.status(201).json({ subject: created });
+    const schema = await getSmartStudySchemaStatus();
+    const [created] = schema.academicV2
+      ? await db
+          .insert(subjects)
+          .values({ userId, name, color, teacher, classroom, description, topicsJson })
+          .returning()
+      : await db
+          .insert(subjects)
+          .values({ userId, name, color, teacher, classroom, description })
+          .returning({
+            id: subjects.id,
+            userId: subjects.userId,
+            classId: subjects.classId,
+            name: subjects.name,
+            color: subjects.color,
+            teacher: subjects.teacher,
+            classroom: subjects.classroom,
+            description: subjects.description,
+            createdAt: subjects.createdAt,
+            updatedAt: subjects.updatedAt,
+          });
+    res.status(201).json({ subject: { topicsJson: [], ...created } });
   } catch (error) {
     console.error('POST /subjects error:', error);
     res.status(500).json({ error: 'No se pudo crear la asignatura.' });
@@ -108,23 +294,46 @@ router.patch('/subjects/:id', async (req: AuthRequest, res) => {
     const classroom = req.body.classroom !== undefined ? String(req.body.classroom).trim() : undefined;
     const description =
       req.body.description !== undefined ? String(req.body.description).trim() : undefined;
+    const topicsJson =
+      req.body.topicsJson !== undefined ? sanitizeSubjectTopics(req.body.topicsJson) : undefined;
 
     if (name !== undefined && !name) {
       return res.status(400).json({ error: 'El nombre no puede estar vacío.' });
     }
 
-    const [updated] = await db
-      .update(subjects)
-      .set({
-        ...(name !== undefined ? { name } : {}),
-        ...(color !== undefined ? { color } : {}),
-        ...(teacher !== undefined ? { teacher } : {}),
-        ...(classroom !== undefined ? { classroom } : {}),
-        ...(description !== undefined ? { description } : {}),
-        updatedAt: new Date(),
-      })
-      .where(and(eq(subjects.id, id), eq(subjects.userId, userId)))
-      .returning();
+    const schema = await getSmartStudySchemaStatus();
+    const updateValues = {
+      ...(name !== undefined ? { name } : {}),
+      ...(color !== undefined ? { color } : {}),
+      ...(teacher !== undefined ? { teacher } : {}),
+      ...(classroom !== undefined ? { classroom } : {}),
+      ...(description !== undefined ? { description } : {}),
+      ...(schema.academicV2 && topicsJson !== undefined ? { topicsJson } : {}),
+      updatedAt: new Date(),
+    };
+
+    const [updated] = schema.academicV2
+      ? await db
+          .update(subjects)
+          .set(updateValues)
+          .where(and(eq(subjects.id, id), eq(subjects.userId, userId)))
+          .returning()
+      : await db
+          .update(subjects)
+          .set(updateValues)
+          .where(and(eq(subjects.id, id), eq(subjects.userId, userId)))
+          .returning({
+            id: subjects.id,
+            userId: subjects.userId,
+            classId: subjects.classId,
+            name: subjects.name,
+            color: subjects.color,
+            teacher: subjects.teacher,
+            classroom: subjects.classroom,
+            description: subjects.description,
+            createdAt: subjects.createdAt,
+            updatedAt: subjects.updatedAt,
+          });
 
     if (!updated) return res.status(404).json({ error: 'Asignatura no encontrada.' });
 
@@ -145,7 +354,7 @@ router.patch('/subjects/:id', async (req: AuthRequest, res) => {
         .where(and(eq(classScheduleEntries.subjectId, id), eq(classScheduleEntries.userId, userId)));
     }
 
-    res.json({ subject: updated });
+    res.json({ subject: { topicsJson: [], ...updated } });
   } catch (error) {
     console.error('PATCH /subjects error:', error);
     res.status(500).json({ error: 'No se pudo actualizar la asignatura.' });
@@ -158,7 +367,7 @@ router.delete('/subjects/:id', async (req: AuthRequest, res) => {
     const [deleted] = await db
       .delete(subjects)
       .where(and(eq(subjects.id, req.params.id), eq(subjects.userId, userId)))
-      .returning();
+      .returning({ id: subjects.id });
     if (!deleted) return res.status(404).json({ error: 'Asignatura no encontrada.' });
     res.json({ deletedId: deleted.id });
   } catch (error) {
@@ -171,11 +380,7 @@ router.delete('/subjects/:id', async (req: AuthRequest, res) => {
 router.get('/tasks', async (req: AuthRequest, res) => {
   try {
     const userId = req.profile!.id;
-    const rows = await db
-      .select()
-      .from(tasks)
-      .where(eq(tasks.userId, userId))
-      .orderBy(desc(tasks.createdAt));
+    const rows = await selectTasksSafe(userId);
     res.json({ tasks: rows });
   } catch (error) {
     console.error('GET /tasks error:', error);
@@ -196,23 +401,54 @@ router.post('/tasks', async (req: AuthRequest, res) => {
     const status = ['PENDING', 'IN_PROGRESS', 'COMPLETED'].includes(req.body.status)
       ? req.body.status
       : 'PENDING';
+    const subtasksJson = sanitizeChecklistItems(req.body.subtasksJson);
 
     if (!title) return res.status(400).json({ error: 'El título de la tarea es obligatorio.' });
 
-    const [created] = await db
-      .insert(tasks)
-      .values({
-        userId,
-        subjectId,
-        title,
-        description,
-        dueDate,
-        priority,
-        status,
-        completedAt: status === 'COMPLETED' ? new Date() : null,
-        xpAwarded: status === 'COMPLETED',
-      })
-      .returning();
+    const schema = await getSmartStudySchemaStatus();
+    const [created] = schema.academicV2
+      ? await db
+          .insert(tasks)
+          .values({
+            userId,
+            subjectId,
+            title,
+            description,
+            dueDate,
+            priority,
+            status,
+            subtasksJson,
+            completedAt: status === 'COMPLETED' ? new Date() : null,
+            xpAwarded: status === 'COMPLETED',
+          })
+          .returning()
+      : await db
+          .insert(tasks)
+          .values({
+            userId,
+            subjectId,
+            title,
+            description,
+            dueDate,
+            priority,
+            status,
+            completedAt: status === 'COMPLETED' ? new Date() : null,
+            xpAwarded: status === 'COMPLETED',
+          })
+          .returning({
+            id: tasks.id,
+            userId: tasks.userId,
+            subjectId: tasks.subjectId,
+            title: tasks.title,
+            description: tasks.description,
+            dueDate: tasks.dueDate,
+            priority: tasks.priority,
+            status: tasks.status,
+            completedAt: tasks.completedAt,
+            xpAwarded: tasks.xpAwarded,
+            createdAt: tasks.createdAt,
+            updatedAt: tasks.updatedAt,
+          });
 
     let reward = null;
     if (status === 'COMPLETED') {
@@ -225,7 +461,7 @@ router.post('/tasks', async (req: AuthRequest, res) => {
       });
     }
 
-    res.status(201).json({ task: created, reward });
+    res.status(201).json({ task: { subtasksJson: [], ...created }, reward });
   } catch (error) {
     console.error('POST /tasks error:', error);
     res.status(500).json({ error: 'No se pudo crear la tarea.' });
@@ -235,8 +471,14 @@ router.post('/tasks', async (req: AuthRequest, res) => {
 router.patch('/tasks/:id', async (req: AuthRequest, res) => {
   try {
     const userId = req.profile!.id;
+    const schema = await getSmartStudySchemaStatus();
     const [existing] = await db
-      .select()
+      .select({
+        id: tasks.id,
+        status: tasks.status,
+        completedAt: tasks.completedAt,
+        xpAwarded: tasks.xpAwarded,
+      })
       .from(tasks)
       .where(and(eq(tasks.id, req.params.id), eq(tasks.userId, userId)))
       .limit(1);
@@ -249,29 +491,52 @@ router.patch('/tasks/:id', async (req: AuthRequest, res) => {
         : existing.status;
 
     const becomingCompleted = nextStatus === 'COMPLETED' && !existing.xpAwarded;
+    const subtasksJson =
+      req.body.subtasksJson !== undefined ? sanitizeChecklistItems(req.body.subtasksJson) : undefined;
 
-    const [updated] = await db
-      .update(tasks)
-      .set({
-        ...(req.body.title !== undefined ? { title: String(req.body.title).trim() } : {}),
-        ...(req.body.description !== undefined
-          ? { description: String(req.body.description).trim() }
-          : {}),
-        ...(req.body.subjectId !== undefined ? { subjectId: req.body.subjectId || null } : {}),
-        ...(req.body.dueDate !== undefined
-          ? { dueDate: req.body.dueDate ? new Date(req.body.dueDate) : null }
-          : {}),
-        ...(req.body.priority !== undefined && ['LOW', 'MEDIUM', 'HIGH'].includes(req.body.priority)
-          ? { priority: req.body.priority }
-          : {}),
-        status: nextStatus,
-        completedAt:
-          nextStatus === 'COMPLETED' ? existing.completedAt || new Date() : null,
-        xpAwarded: existing.xpAwarded || becomingCompleted,
-        updatedAt: new Date(),
-      })
-      .where(and(eq(tasks.id, req.params.id), eq(tasks.userId, userId)))
-      .returning();
+    const updateValues = {
+      ...(req.body.title !== undefined ? { title: String(req.body.title).trim() } : {}),
+      ...(req.body.description !== undefined
+        ? { description: String(req.body.description).trim() }
+        : {}),
+      ...(req.body.subjectId !== undefined ? { subjectId: req.body.subjectId || null } : {}),
+      ...(req.body.dueDate !== undefined
+        ? { dueDate: req.body.dueDate ? new Date(req.body.dueDate) : null }
+        : {}),
+      ...(req.body.priority !== undefined && ['LOW', 'MEDIUM', 'HIGH'].includes(req.body.priority)
+        ? { priority: req.body.priority }
+        : {}),
+      ...(schema.academicV2 && subtasksJson !== undefined ? { subtasksJson } : {}),
+      status: nextStatus,
+      completedAt: nextStatus === 'COMPLETED' ? existing.completedAt || new Date() : null,
+      xpAwarded: existing.xpAwarded || becomingCompleted,
+      updatedAt: new Date(),
+    };
+
+    const [updated] = schema.academicV2
+      ? await db
+          .update(tasks)
+          .set(updateValues)
+          .where(and(eq(tasks.id, req.params.id), eq(tasks.userId, userId)))
+          .returning()
+      : await db
+          .update(tasks)
+          .set(updateValues)
+          .where(and(eq(tasks.id, req.params.id), eq(tasks.userId, userId)))
+          .returning({
+            id: tasks.id,
+            userId: tasks.userId,
+            subjectId: tasks.subjectId,
+            title: tasks.title,
+            description: tasks.description,
+            dueDate: tasks.dueDate,
+            priority: tasks.priority,
+            status: tasks.status,
+            completedAt: tasks.completedAt,
+            xpAwarded: tasks.xpAwarded,
+            createdAt: tasks.createdAt,
+            updatedAt: tasks.updatedAt,
+          });
 
     let reward = null;
     if (becomingCompleted) {
@@ -284,7 +549,7 @@ router.patch('/tasks/:id', async (req: AuthRequest, res) => {
       });
     }
 
-    res.json({ task: updated, reward });
+    res.json({ task: { subtasksJson: [], ...updated }, reward });
   } catch (error) {
     console.error('PATCH /tasks error:', error);
     res.status(500).json({ error: 'No se pudo actualizar la tarea.' });
@@ -297,7 +562,7 @@ router.delete('/tasks/:id', async (req: AuthRequest, res) => {
     const [deleted] = await db
       .delete(tasks)
       .where(and(eq(tasks.id, req.params.id), eq(tasks.userId, userId)))
-      .returning();
+      .returning({ id: tasks.id });
     if (!deleted) return res.status(404).json({ error: 'Tarea no encontrada.' });
     res.json({ deletedId: deleted.id });
   } catch (error) {
@@ -309,11 +574,7 @@ router.delete('/tasks/:id', async (req: AuthRequest, res) => {
 // ==================== EXAMS ====================
 router.get('/exams', async (req: AuthRequest, res) => {
   try {
-    const rows = await db
-      .select()
-      .from(exams)
-      .where(eq(exams.userId, req.profile!.id))
-      .orderBy(exams.examDate);
+    const rows = await selectExamsSafe(req.profile!.id);
     res.json({ exams: rows });
   } catch (error) {
     console.error('GET /exams error:', error);
@@ -332,26 +593,55 @@ router.post('/exams', async (req: AuthRequest, res) => {
     const prepStatus = ['NOT_STARTED', 'IN_PROGRESS', 'READY'].includes(req.body.prepStatus)
       ? req.body.prepStatus
       : 'NOT_STARTED';
+    const topicsJson = sanitizeChecklistItems(req.body.topicsJson);
 
     if (!title || !examDate || isNaN(examDate.getTime())) {
       return res.status(400).json({ error: 'El nombre y la fecha del examen son obligatorios.' });
     }
 
-    const [created] = await db
-      .insert(exams)
-      .values({
-        userId: req.profile!.id,
-        subjectId,
-        title,
-        examDate,
-        examTime,
-        description,
-        syllabus,
-        prepStatus,
-      })
-      .returning();
+    const schema = await getSmartStudySchemaStatus();
+    const [created] = schema.academicV2
+      ? await db
+          .insert(exams)
+          .values({
+            userId: req.profile!.id,
+            subjectId,
+            title,
+            examDate,
+            examTime,
+            description,
+            syllabus,
+            topicsJson,
+            prepStatus,
+          })
+          .returning()
+      : await db
+          .insert(exams)
+          .values({
+            userId: req.profile!.id,
+            subjectId,
+            title,
+            examDate,
+            examTime,
+            description,
+            syllabus,
+            prepStatus,
+          })
+          .returning({
+            id: exams.id,
+            userId: exams.userId,
+            subjectId: exams.subjectId,
+            title: exams.title,
+            examDate: exams.examDate,
+            examTime: exams.examTime,
+            description: exams.description,
+            syllabus: exams.syllabus,
+            prepStatus: exams.prepStatus,
+            createdAt: exams.createdAt,
+            updatedAt: exams.updatedAt,
+          });
 
-    res.status(201).json({ exam: created });
+    res.status(201).json({ exam: { topicsJson: [], linkedGradeId: null, ...created } });
   } catch (error) {
     console.error('POST /exams error:', error);
     res.status(500).json({ error: 'No se pudo registrar el examen.' });
@@ -361,30 +651,121 @@ router.post('/exams', async (req: AuthRequest, res) => {
 router.patch('/exams/:id', async (req: AuthRequest, res) => {
   try {
     const userId = req.profile!.id;
-    const [updated] = await db
-      .update(exams)
-      .set({
-        ...(req.body.title !== undefined ? { title: String(req.body.title).trim() } : {}),
-        ...(req.body.subjectId !== undefined ? { subjectId: req.body.subjectId || null } : {}),
-        ...(req.body.examDate !== undefined ? { examDate: new Date(req.body.examDate) } : {}),
-        ...(req.body.examTime !== undefined ? { examTime: req.body.examTime || null } : {}),
-        ...(req.body.description !== undefined
-          ? { description: String(req.body.description).trim() }
-          : {}),
-        ...(req.body.syllabus !== undefined ? { syllabus: String(req.body.syllabus).trim() } : {}),
-        ...(req.body.prepStatus !== undefined &&
-        ['NOT_STARTED', 'IN_PROGRESS', 'READY'].includes(req.body.prepStatus)
-          ? { prepStatus: req.body.prepStatus }
-          : {}),
-        updatedAt: new Date(),
-      })
-      .where(and(eq(exams.id, req.params.id), eq(exams.userId, userId)))
-      .returning();
+    const schema = await getSmartStudySchemaStatus();
+    const topicsJson =
+      req.body.topicsJson !== undefined ? sanitizeChecklistItems(req.body.topicsJson) : undefined;
+    const updateValues = {
+      ...(req.body.title !== undefined ? { title: String(req.body.title).trim() } : {}),
+      ...(req.body.subjectId !== undefined ? { subjectId: req.body.subjectId || null } : {}),
+      ...(req.body.examDate !== undefined ? { examDate: new Date(req.body.examDate) } : {}),
+      ...(req.body.examTime !== undefined ? { examTime: req.body.examTime || null } : {}),
+      ...(req.body.description !== undefined
+        ? { description: String(req.body.description).trim() }
+        : {}),
+      ...(req.body.syllabus !== undefined ? { syllabus: String(req.body.syllabus).trim() } : {}),
+      ...(req.body.prepStatus !== undefined &&
+      ['NOT_STARTED', 'IN_PROGRESS', 'READY'].includes(req.body.prepStatus)
+        ? { prepStatus: req.body.prepStatus }
+        : {}),
+      ...(schema.academicV2 && topicsJson !== undefined ? { topicsJson } : {}),
+      ...(schema.academicV2 && req.body.linkedGradeId !== undefined
+        ? { linkedGradeId: req.body.linkedGradeId ? String(req.body.linkedGradeId) : null }
+        : {}),
+      updatedAt: new Date(),
+    };
+
+    const [updated] = schema.academicV2
+      ? await db
+          .update(exams)
+          .set(updateValues)
+          .where(and(eq(exams.id, req.params.id), eq(exams.userId, userId)))
+          .returning()
+      : await db
+          .update(exams)
+          .set(updateValues)
+          .where(and(eq(exams.id, req.params.id), eq(exams.userId, userId)))
+          .returning({
+            id: exams.id,
+            userId: exams.userId,
+            subjectId: exams.subjectId,
+            title: exams.title,
+            examDate: exams.examDate,
+            examTime: exams.examTime,
+            description: exams.description,
+            syllabus: exams.syllabus,
+            prepStatus: exams.prepStatus,
+            createdAt: exams.createdAt,
+            updatedAt: exams.updatedAt,
+          });
+
     if (!updated) return res.status(404).json({ error: 'Examen no encontrado.' });
-    res.json({ exam: updated });
+    res.json({ exam: { topicsJson: [], linkedGradeId: null, ...updated } });
   } catch (error) {
     console.error('PATCH /exams error:', error);
     res.status(500).json({ error: 'No se pudo actualizar el examen.' });
+  }
+});
+
+router.post('/exams/:id/record-grade', async (req: AuthRequest, res) => {
+  try {
+    const userId = req.profile!.id;
+    const schema = await getSmartStudySchemaStatus();
+    const [exam] = await db
+      .select({
+        id: exams.id,
+        title: exams.title,
+        subjectId: exams.subjectId,
+        examDate: exams.examDate,
+      })
+      .from(exams)
+      .where(and(eq(exams.id, req.params.id), eq(exams.userId, userId)))
+      .limit(1);
+
+    if (!exam) return res.status(404).json({ error: 'Examen no encontrado.' });
+
+    const subjectId = req.body.subjectId ? String(req.body.subjectId) : exam.subjectId;
+    if (!subjectId) {
+      return res.status(400).json({ error: 'Selecciona una asignatura para vincular la calificación.' });
+    }
+
+    const score = Number(req.body.score);
+    const maxScore = Number(req.body.maxScore || 10);
+    const assessmentName = String(req.body.assessmentName || exam.title).trim();
+    const comment = String(req.body.comment || '').trim();
+    const gradedAt = req.body.gradedAt ? new Date(req.body.gradedAt) : exam.examDate;
+
+    if (isNaN(score) || isNaN(maxScore) || maxScore <= 0 || score < 0 || score > maxScore) {
+      return res.status(400).json({ error: 'Revisa la nota y la nota máxima.' });
+    }
+
+    const [createdGrade] = await db
+      .insert(grades)
+      .values({ userId, subjectId, assessmentName, score, maxScore, gradedAt, comment })
+      .returning();
+
+    if (schema.academicV2) {
+      await db
+        .update(exams)
+        .set({ linkedGradeId: createdGrade.id, prepStatus: 'READY', updatedAt: new Date() })
+        .where(and(eq(exams.id, exam.id), eq(exams.userId, userId)));
+    }
+
+    const reward = await awardXpAndEvaluate(userId, {
+      amount: 10,
+      sourceType: 'GRADE',
+      sourceId: createdGrade.id,
+      description: `Nota de examen: ${assessmentName}`,
+      missionActionType: 'RECORD_GRADE',
+    });
+
+    res.status(201).json({
+      grade: createdGrade,
+      linkedGradeId: createdGrade.id,
+      reward,
+    });
+  } catch (error) {
+    console.error('POST /exams/:id/record-grade error:', error);
+    res.status(500).json({ error: 'No se pudo registrar la calificación del examen.' });
   }
 });
 
@@ -393,7 +774,7 @@ router.delete('/exams/:id', async (req: AuthRequest, res) => {
     const [deleted] = await db
       .delete(exams)
       .where(and(eq(exams.id, req.params.id), eq(exams.userId, req.profile!.id)))
-      .returning();
+      .returning({ id: exams.id });
     if (!deleted) return res.status(404).json({ error: 'Examen no encontrado.' });
     res.json({ deletedId: deleted.id });
   } catch (error) {
@@ -408,8 +789,8 @@ router.get('/calendar', async (req: AuthRequest, res) => {
     const userId = req.profile!.id;
     const [eventsRows, tasksRows, examsRows, myParticipations] = await Promise.all([
       db.select().from(calendarEvents).where(eq(calendarEvents.userId, userId)),
-      db.select().from(tasks).where(eq(tasks.userId, userId)),
-      db.select().from(exams).where(eq(exams.userId, userId)),
+      selectTasksSafe(userId),
+      selectExamsSafe(userId),
       db
         .select({
           id: communityEvents.id,
@@ -475,6 +856,48 @@ router.post('/calendar-events', async (req: AuthRequest, res) => {
   }
 });
 
+router.patch('/calendar-events/:id', async (req: AuthRequest, res) => {
+  try {
+    const userId = req.profile!.id;
+    const title = req.body.title !== undefined ? String(req.body.title).trim() : undefined;
+    if (title !== undefined && !title) {
+      return res.status(400).json({ error: 'El título del evento no puede estar vacío.' });
+    }
+    const startAt = req.body.startAt !== undefined ? new Date(req.body.startAt) : undefined;
+    if (startAt && isNaN(startAt.getTime())) {
+      return res.status(400).json({ error: 'Fecha de inicio inválida.' });
+    }
+    const endAt =
+      req.body.endAt !== undefined ? (req.body.endAt ? new Date(req.body.endAt) : null) : undefined;
+
+    const [updated] = await db
+      .update(calendarEvents)
+      .set({
+        ...(title !== undefined ? { title } : {}),
+        ...(req.body.description !== undefined
+          ? { description: String(req.body.description).trim() }
+          : {}),
+        ...(req.body.subjectId !== undefined ? { subjectId: req.body.subjectId || null } : {}),
+        ...(req.body.eventType !== undefined &&
+        ['PERSONAL', 'STUDY', 'OTHER'].includes(req.body.eventType)
+          ? { eventType: req.body.eventType }
+          : {}),
+        ...(startAt !== undefined ? { startAt } : {}),
+        ...(endAt !== undefined ? { endAt } : {}),
+        ...(req.body.allDay !== undefined ? { allDay: Boolean(req.body.allDay) } : {}),
+        updatedAt: new Date(),
+      })
+      .where(and(eq(calendarEvents.id, req.params.id), eq(calendarEvents.userId, userId)))
+      .returning();
+
+    if (!updated) return res.status(404).json({ error: 'Evento no encontrado.' });
+    res.json({ event: updated });
+  } catch (error) {
+    console.error('PATCH /calendar-events/:id error:', error);
+    res.status(500).json({ error: 'No se pudo actualizar el evento.' });
+  }
+});
+
 router.delete('/calendar-events/:id', async (req: AuthRequest, res) => {
   try {
     const [deleted] = await db
@@ -494,7 +917,7 @@ router.get('/notes', async (req: AuthRequest, res) => {
   try {
     const userId = req.profile!.id;
     const [rows, shareRows] = await Promise.all([
-      db.select().from(notes).where(eq(notes.userId, userId)).orderBy(desc(notes.updatedAt)),
+      selectNotesSafe(userId),
       db.select({ noteId: noteShares.noteId }).from(noteShares).where(eq(noteShares.ownerId, userId)),
     ]);
 
@@ -778,17 +1201,52 @@ router.post('/notes', async (req: AuthRequest, res) => {
     const userId = req.profile!.id;
     const title = String(req.body.title || '').trim();
     const content = String(req.body.content || '');
+    const summary = String(req.body.summary || '').trim().slice(0, 1200);
+    const studyStatus = ['RAW', 'REVIEWED', 'MASTERED'].includes(String(req.body.studyStatus))
+      ? String(req.body.studyStatus)
+      : 'RAW';
     const category = String(req.body.category || 'General').trim() || 'General';
     const subjectId = req.body.subjectId ? String(req.body.subjectId) : null;
     const attachmentUrl = req.body.attachmentUrl ? String(req.body.attachmentUrl) : null;
     const attachmentName = req.body.attachmentName ? String(req.body.attachmentName) : null;
+    const topicTags = sanitizeSubjectTopics(req.body.topicTags);
 
     if (!title) return res.status(400).json({ error: 'El título del apunte es obligatorio.' });
 
-    const [created] = await db
-      .insert(notes)
-      .values({ userId, subjectId, title, content, category, attachmentUrl, attachmentName })
-      .returning();
+    const schema = await getSmartStudySchemaStatus();
+    const [created] =
+      schema.academicV2 && schema.notesExtended
+        ? await db
+            .insert(notes)
+            .values({
+              userId,
+              subjectId,
+              title,
+              content,
+              summary,
+              studyStatus,
+              category,
+              attachmentUrl,
+              attachmentName,
+              topicTags,
+            })
+            .returning()
+        : await db
+            .insert(notes)
+            .values({ userId, subjectId, title, content, category, attachmentUrl, attachmentName })
+            .returning({
+              id: notes.id,
+              userId: notes.userId,
+              subjectId: notes.subjectId,
+              title: notes.title,
+              content: notes.content,
+              category: notes.category,
+              attachmentUrl: notes.attachmentUrl,
+              attachmentName: notes.attachmentName,
+              visibility: notes.visibility,
+              createdAt: notes.createdAt,
+              updatedAt: notes.updatedAt,
+            });
 
     const reward = await awardXpAndEvaluate(userId, {
       amount: 15,
@@ -798,7 +1256,10 @@ router.post('/notes', async (req: AuthRequest, res) => {
       missionActionType: 'CREATE_NOTE',
     });
 
-    res.status(201).json({ note: created, reward });
+    res.status(201).json({
+      note: { summary: '', studyStatus: 'RAW', topicTags: [], ...created },
+      reward,
+    });
   } catch (error) {
     console.error('POST /notes error:', error);
     res.status(500).json({ error: 'No se pudo guardar el apunte.' });
@@ -808,26 +1269,59 @@ router.post('/notes', async (req: AuthRequest, res) => {
 router.patch('/notes/:id', async (req: AuthRequest, res) => {
   try {
     const userId = req.profile!.id;
-    const [updated] = await db
-      .update(notes)
-      .set({
-        ...(req.body.title !== undefined ? { title: String(req.body.title).trim() } : {}),
-        ...(req.body.content !== undefined ? { content: String(req.body.content) } : {}),
-        ...(req.body.category !== undefined ? { category: String(req.body.category).trim() } : {}),
-        ...(req.body.subjectId !== undefined ? { subjectId: req.body.subjectId || null } : {}),
-        ...(req.body.attachmentUrl !== undefined
-          ? { attachmentUrl: req.body.attachmentUrl || null }
-          : {}),
-        ...(req.body.attachmentName !== undefined
-          ? { attachmentName: req.body.attachmentName || null }
-          : {}),
-        updatedAt: new Date(),
-      })
-      .where(and(eq(notes.id, req.params.id), eq(notes.userId, userId)))
-      .returning();
+    const schema = await getSmartStudySchemaStatus();
+    const updateValues = {
+      ...(req.body.title !== undefined ? { title: String(req.body.title).trim() } : {}),
+      ...(req.body.content !== undefined ? { content: String(req.body.content) } : {}),
+      ...(req.body.category !== undefined ? { category: String(req.body.category).trim() } : {}),
+      ...(req.body.subjectId !== undefined ? { subjectId: req.body.subjectId || null } : {}),
+      ...(req.body.attachmentUrl !== undefined
+        ? { attachmentUrl: req.body.attachmentUrl || null }
+        : {}),
+      ...(req.body.attachmentName !== undefined
+        ? { attachmentName: req.body.attachmentName || null }
+        : {}),
+      ...(schema.academicV2 && req.body.summary !== undefined
+        ? { summary: String(req.body.summary).trim().slice(0, 1200) }
+        : {}),
+      ...(schema.academicV2 &&
+      req.body.studyStatus !== undefined &&
+      ['RAW', 'REVIEWED', 'MASTERED'].includes(String(req.body.studyStatus))
+        ? { studyStatus: String(req.body.studyStatus) }
+        : {}),
+      ...(schema.notesExtended && req.body.topicTags !== undefined
+        ? { topicTags: sanitizeSubjectTopics(req.body.topicTags) }
+        : {}),
+      updatedAt: new Date(),
+    };
+
+    const [updated] =
+      schema.academicV2 && schema.notesExtended
+        ? await db
+            .update(notes)
+            .set(updateValues)
+            .where(and(eq(notes.id, req.params.id), eq(notes.userId, userId)))
+            .returning()
+        : await db
+            .update(notes)
+            .set(updateValues)
+            .where(and(eq(notes.id, req.params.id), eq(notes.userId, userId)))
+            .returning({
+              id: notes.id,
+              userId: notes.userId,
+              subjectId: notes.subjectId,
+              title: notes.title,
+              content: notes.content,
+              category: notes.category,
+              attachmentUrl: notes.attachmentUrl,
+              attachmentName: notes.attachmentName,
+              visibility: notes.visibility,
+              createdAt: notes.createdAt,
+              updatedAt: notes.updatedAt,
+            });
 
     if (!updated) return res.status(404).json({ error: 'Apunte no encontrado.' });
-    res.json({ note: updated });
+    res.json({ note: { summary: '', studyStatus: 'RAW', topicTags: [], ...updated } });
   } catch (error) {
     console.error('PATCH /notes error:', error);
     res.status(500).json({ error: 'No se pudo actualizar el apunte.' });
@@ -839,7 +1333,7 @@ router.delete('/notes/:id', async (req: AuthRequest, res) => {
     const [deleted] = await db
       .delete(notes)
       .where(and(eq(notes.id, req.params.id), eq(notes.userId, req.profile!.id)))
-      .returning();
+      .returning({ id: notes.id });
     if (!deleted) return res.status(404).json({ error: 'Apunte no encontrado.' });
     res.json({ deletedId: deleted.id });
   } catch (error) {
@@ -854,7 +1348,7 @@ router.get('/grades', async (req: AuthRequest, res) => {
     const userId = req.profile!.id;
     const [gradeRows, subjectRows] = await Promise.all([
       db.select().from(grades).where(eq(grades.userId, userId)).orderBy(grades.gradedAt),
-      db.select().from(subjects).where(eq(subjects.userId, userId)),
+      selectSubjectsSafe(userId),
     ]);
 
     const subjectMap = new Map(subjectRows.map((s) => [s.id, s]));
@@ -963,11 +1457,11 @@ router.get('/analytics', async (req: AuthRequest, res) => {
   try {
     const userId = req.profile!.id;
     const [taskRows, subjectRows, gradeRows, noteRows, examRows] = await Promise.all([
-      db.select().from(tasks).where(eq(tasks.userId, userId)),
-      db.select().from(subjects).where(eq(subjects.userId, userId)),
+      selectTasksSafe(userId),
+      selectSubjectsSafe(userId),
       db.select().from(grades).where(eq(grades.userId, userId)).orderBy(grades.gradedAt),
-      db.select().from(notes).where(eq(notes.userId, userId)),
-      db.select().from(exams).where(eq(exams.userId, userId)),
+      selectNotesSafe(userId),
+      selectExamsSafe(userId),
     ]);
 
     const completedTasks = taskRows.filter((t) => t.status === 'COMPLETED').length;

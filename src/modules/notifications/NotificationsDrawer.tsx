@@ -4,13 +4,13 @@ import { apiFetch } from '../../lib/api.ts';
 import { useAuth } from '../../contexts/AuthContext.tsx';
 import { useToast } from '../../contexts/ToastContext.tsx';
 import { EmptyState } from '../../components/ui/EmptyState.tsx';
-import type { AppRoute, NotificationItem } from '../../types/mystudent.ts';
+import type { AnyAppRoute, NotificationItem } from '../../types/mystudent.ts';
 
 interface NotificationsDrawerProps {
   open: boolean;
   onClose: () => void;
   onUnreadCountChange: (count: number) => void;
-  onNavigate: (route: AppRoute) => void;
+  onNavigate: (route: AnyAppRoute, subTab?: string) => void;
 }
 
 export function NotificationsDrawer({
@@ -87,21 +87,53 @@ export function NotificationsDrawer({
 
   if (!open) return null;
 
-  const routeFromLink = (linkPath: string | null): AppRoute | null => {
+  const routeFromLink = (
+    linkPath: string | null
+  ): { route: AnyAppRoute; subTab?: string } | null => {
     if (!linkPath) return null;
-    if (linkPath.includes('study-rooms') || linkPath.includes('study_rooms')) return 'study_rooms';
-    if (linkPath.includes('messages')) return 'messages';
-    if (linkPath.includes('social')) return 'social';
-    if (linkPath.includes('groups')) return 'social';
-    if (linkPath.includes('gamification')) return 'gamification';
-    if (linkPath.includes('support')) return 'support';
-    if (linkPath.includes('reminders')) return 'reminders';
-    if (linkPath.includes('study')) return 'study';
-    if (linkPath.includes('schedule') || linkPath.includes('horario')) return 'schedule';
-    if (linkPath.includes('academic')) return 'academic';
-    if (linkPath.includes('recruitment') || linkPath.includes('postul')) return 'recruitment';
-    if (linkPath.includes('admin')) return 'admin';
-    return 'dashboard';
+    if (linkPath.includes('study-rooms') || linkPath.includes('study_rooms')) {
+      return { route: 'study', subTab: 'study_rooms' };
+    }
+    if (linkPath.includes('messages') || linkPath.includes('mensajes')) {
+      return { route: 'community', subTab: 'messages' };
+    }
+    if (linkPath.includes('classes') || linkPath.includes('clases')) {
+      return { route: 'community', subTab: 'classes' };
+    }
+    if (linkPath.includes('social') || linkPath.includes('groups') || linkPath.includes('comunidad')) {
+      return { route: 'community', subTab: 'social' };
+    }
+    if (linkPath.includes('gamification') || linkPath.includes('progreso')) {
+      return { route: 'study', subTab: 'gamification' };
+    }
+    if (linkPath.includes('support') || linkPath.includes('soporte')) {
+      return { route: 'profile', subTab: 'support' };
+    }
+    if (linkPath.includes('legal')) {
+      return { route: 'profile', subTab: 'legal' };
+    }
+    if (linkPath.includes('reminders') || linkPath.includes('recordatorios')) {
+      return { route: 'study', subTab: 'reminders' };
+    }
+    if (linkPath.includes('schedule') || linkPath.includes('horario')) {
+      return { route: 'study', subTab: 'schedule' };
+    }
+    if (linkPath.includes('academy')) {
+      return { route: 'study', subTab: 'academy' };
+    }
+    if (linkPath.includes('study') || linkPath.includes('temporizador')) {
+      return { route: 'study', subTab: 'focus' };
+    }
+    if (linkPath.includes('academic') || linkPath.includes('estudio')) {
+      return { route: 'study', subTab: 'tasks' };
+    }
+    if (linkPath.includes('recruitment') || linkPath.includes('postul')) {
+      return { route: 'profile', subTab: 'recruitment' };
+    }
+    if (linkPath.includes('admin')) {
+      return { route: 'admin' };
+    }
+    return { route: 'dashboard' };
   };
 
   return (
@@ -173,7 +205,7 @@ export function NotificationsDrawer({
                       if (!n.isRead) markRead(n.id);
                       const dest = routeFromLink(n.linkPath);
                       if (dest) {
-                        onNavigate(dest);
+                        onNavigate(dest.route, dest.subTab);
                         onClose();
                       }
                     }}

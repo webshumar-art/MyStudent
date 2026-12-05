@@ -21,6 +21,7 @@ import {
   exams,
   notes,
   profiles,
+  studyRooms,
   subjects,
   uploadedFiles,
 } from '../db/schema.ts';
@@ -33,6 +34,7 @@ import {
 import { awardXpAndEvaluate } from '../services/gamification.ts';
 import {
   ensureCreditBalance,
+  getAdminCreditLedger,
   getUserCreditsSummary,
 } from '../services/ai/AICreditService.ts';
 import {
@@ -42,11 +44,32 @@ import {
   listUserAIDocuments,
   processAndStoreAIDocument,
 } from '../services/ai/AIFileProcessor.ts';
-import { getAllAIOperationsAndModels } from '../services/ai/AIModelRouter.ts';
+import {
+  getRecentRouterEvents,
+  resetProviderCircuit,
+} from '../services/ai/AIHealthMonitor.ts';
+import {
+  ensureFallbackProvidersAndModelsSeeded,
+  getAllAIOperationsAndModels,
+  testAIProviderConnection,
+} from '../services/ai/AIModelRouter.ts';
+import {
+  discoverOllamaModels,
+  ensureOllamaConfigLoaded,
+  getSanitizedOllamaConfig,
+  setOllamaRuntimeConfig,
+  validateOllamaBaseUrl,
+} from '../services/ai/providers/OllamaProvider.ts';
+import {
+  cancelQueueJob,
+  getAdminQueueOverview,
+  recoverStaleJobs,
+} from '../services/ai/AIQueueService.ts';
 import {
   getAdminAIAnalytics,
   getUserUsageMetrics,
 } from '../services/ai/AIUsageService.ts';
+import { ALL_AI_PROVIDER_KEYS, type AIProviderKey } from '../services/ai/types.ts';
 import {
   generateAssessment,
   generateFlashcards,
@@ -244,16 +267,49 @@ router.delete('/documents/:id', async (req: AuthRequest, res) => {
 });
 
 // ==================== CONVERSATIONS & STREAMING TUTOR CHAT ====================
+async function getRoomConversationIdSet(userId: string): Promise<Set<string>> {
+  const rows = await db
+    .select({ convId: studyRooms.sharedAiConversationId })
+    .from(studyRooms)
+    .where(eq(studyRooms.creatorId, userId));
+  return new Set(rows.map((r) => r.convId).filter((id): id is string => Boolean(id)));
+}
+
 router.get('/conversations', async (req: AuthRequest, res) => {
   try {
-    const rows = await db
-      .select()
-      .from(aiConversations)
-      .where(eq(aiConversations.userId, req.profile!.id))
-      .orderBy(desc(aiConversations.lastMessageAt))
-      .limit(60);
+    const userId = req.profile!.id;
+    const [schemaStatus, roomConvIds] = await Promise.all([
+      getSmartStudySchemaStatus(),
+      getRoomConversationIdSet(userId),
+    ]);
 
-    res.json({ conversations: rows });
+    const rows = schemaStatus.aiConvScoped
+      ? await db
+          .select()
+          .from(aiConversations)
+          .where(and(eq(aiConversations.userId, userId), eq(aiConversations.scope, 'PERSONAL')))
+          .orderBy(desc(aiConversations.lastMessageAt))
+          .limit(60)
+      : await db
+          .select({
+            id: aiConversations.id,
+            userId: aiConversations.userId,
+            subjectId: aiConversations.subjectId,
+            title: aiConversations.title,
+            mode: aiConversations.mode,
+            educationLevel: aiConversations.educationLevel,
+            course: aiConversations.course,
+            lastMessageAt: aiConversations.lastMessageAt,
+            createdAt: aiConversations.createdAt,
+            updatedAt: aiConversations.updatedAt,
+          })
+          .from(aiConversations)
+          .where(eq(aiConversations.userId, userId))
+          .orderBy(desc(aiConversations.lastMessageAt))
+          .limit(60);
+
+    const personalRows = rows.filter((c) => !roomConvIds.has(c.id));
+    res.json({ conversations: personalRows });
   } catch (error) {
     console.error('GET /api/ai/conversations error:', error);
     res.status(500).json({ error: 'No se pudieron cargar las conversaciones.' });
@@ -263,15 +319,46 @@ router.get('/conversations', async (req: AuthRequest, res) => {
 router.get('/conversations/:id', async (req: AuthRequest, res) => {
   try {
     const userId = req.profile!.id;
-    const [conv] = await db
-      .select()
-      .from(aiConversations)
-      .where(and(eq(aiConversations.id, req.params.id), eq(aiConversations.userId, userId)))
-      .limit(1);
+    const [schemaStatus, roomConvIds] = await Promise.all([
+      getSmartStudySchemaStatus(),
+      getRoomConversationIdSet(userId),
+    ]);
+
+    if (roomConvIds.has(req.params.id)) {
+      return res.status(404).json({ error: 'Conversación no encontrada.' });
+    }
+
+    const [conv] = schemaStatus.aiConvScoped
+      ? await db
+          .select()
+          .from(aiConversations)
+          .where(
+            and(
+              eq(aiConversations.id, req.params.id),
+              eq(aiConversations.userId, userId),
+              eq(aiConversations.scope, 'PERSONAL')
+            )
+          )
+          .limit(1)
+      : await db
+          .select({
+            id: aiConversations.id,
+            userId: aiConversations.userId,
+            subjectId: aiConversations.subjectId,
+            title: aiConversations.title,
+            mode: aiConversations.mode,
+            educationLevel: aiConversations.educationLevel,
+            course: aiConversations.course,
+            lastMessageAt: aiConversations.lastMessageAt,
+            createdAt: aiConversations.createdAt,
+            updatedAt: aiConversations.updatedAt,
+          })
+          .from(aiConversations)
+          .where(and(eq(aiConversations.id, req.params.id), eq(aiConversations.userId, userId)))
+          .limit(1);
 
     if (!conv) return res.status(404).json({ error: 'Conversación no encontrada.' });
 
-    const schemaStatus = await getSmartStudySchemaStatus();
     const messages = schemaStatus.aiMessagesExtended
       ? await db
           .select()
@@ -315,12 +402,19 @@ router.get('/conversations/:id', async (req: AuthRequest, res) => {
 
 router.patch('/conversations/:id', async (req: AuthRequest, res) => {
   try {
+    const userId = req.profile!.id;
+    const roomConvIds = await getRoomConversationIdSet(userId);
+    if (roomConvIds.has(req.params.id)) {
+      return res.status(404).json({ error: 'Conversación no encontrada.' });
+    }
+
     const title = req.body.title !== undefined ? String(req.body.title).trim().slice(0, 120) : undefined;
     const subjectId = req.body.subjectId !== undefined ? (req.body.subjectId || null) : undefined;
     if (title !== undefined && !title) {
       return res.status(400).json({ error: 'El título no puede estar vacío.' });
     }
 
+    const schemaStatus = await getSmartStudySchemaStatus();
     const [updated] = await db
       .update(aiConversations)
       .set({
@@ -328,7 +422,15 @@ router.patch('/conversations/:id', async (req: AuthRequest, res) => {
         ...(subjectId !== undefined ? { subjectId } : {}),
         updatedAt: new Date(),
       })
-      .where(and(eq(aiConversations.id, req.params.id), eq(aiConversations.userId, req.profile!.id)))
+      .where(
+        schemaStatus.aiConvScoped
+          ? and(
+              eq(aiConversations.id, req.params.id),
+              eq(aiConversations.userId, userId),
+              eq(aiConversations.scope, 'PERSONAL')
+            )
+          : and(eq(aiConversations.id, req.params.id), eq(aiConversations.userId, userId))
+      )
       .returning();
 
     if (!updated) return res.status(404).json({ error: 'Conversación no encontrada.' });
@@ -341,9 +443,24 @@ router.patch('/conversations/:id', async (req: AuthRequest, res) => {
 
 router.delete('/conversations/:id', async (req: AuthRequest, res) => {
   try {
+    const userId = req.profile!.id;
+    const roomConvIds = await getRoomConversationIdSet(userId);
+    if (roomConvIds.has(req.params.id)) {
+      return res.status(404).json({ error: 'Conversación no encontrada.' });
+    }
+
+    const schemaStatus = await getSmartStudySchemaStatus();
     const [deleted] = await db
       .delete(aiConversations)
-      .where(and(eq(aiConversations.id, req.params.id), eq(aiConversations.userId, req.profile!.id)))
+      .where(
+        schemaStatus.aiConvScoped
+          ? and(
+              eq(aiConversations.id, req.params.id),
+              eq(aiConversations.userId, userId),
+              eq(aiConversations.scope, 'PERSONAL')
+            )
+          : and(eq(aiConversations.id, req.params.id), eq(aiConversations.userId, userId))
+      )
       .returning({ id: aiConversations.id });
 
     if (!deleted) return res.status(404).json({ error: 'Conversación no encontrada.' });
@@ -351,6 +468,18 @@ router.delete('/conversations/:id', async (req: AuthRequest, res) => {
   } catch (error) {
     console.error('DELETE /api/ai/conversations/:id error:', error);
     res.status(500).json({ error: 'No se pudo eliminar la conversación.' });
+  }
+});
+
+router.post('/jobs/:jobId/cancel', async (req: AuthRequest, res) => {
+  try {
+    const result = await cancelQueueJob(req.params.jobId, req.profile!.id, false);
+    res.json(result);
+  } catch (error) {
+    const code = (error as { code?: string })?.code;
+    res.status(code === 'FORBIDDEN' ? 403 : 400).json({
+      error: error instanceof Error ? error.message : 'No se pudo cancelar el trabajo.',
+    });
   }
 });
 
@@ -365,8 +494,18 @@ router.post('/chat', async (req: AuthRequest, res) => {
   res.on('close', onClose);
 
   try {
+    const ensureSseStarted = () => {
+      if (sseStarted || res.headersSent) return;
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.flushHeaders?.();
+      sseStarted = true;
+    };
+
     const writeEvent = (event: string, data: unknown) => {
       if (res.writableEnded) return;
+      ensureSseStarted();
       res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     };
 
@@ -379,15 +518,14 @@ router.post('/chat', async (req: AuthRequest, res) => {
       requestedIntent: req.body.requestedIntent ? String(req.body.requestedIntent) : undefined,
       documentIds: Array.isArray(req.body.documentIds) ? req.body.documentIds.map(String) : [],
       noteIds: Array.isArray(req.body.noteIds) ? req.body.noteIds.map(String) : [],
+      idempotencyKey: req.body.idempotencyKey ? String(req.body.idempotencyKey) : undefined,
       signal: abortController.signal,
-      onMeta: (meta) => {
-        if (!sseStarted) {
-          res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-          res.setHeader('Cache-Control', 'no-cache, no-transform');
-          res.setHeader('Connection', 'keep-alive');
-          res.flushHeaders?.();
-          sseStarted = true;
+      onStatus: (update) => {
+        if (['QUEUED', 'PROCESSING', 'RECOVERING'].includes(update.status)) {
+          writeEvent('status', update);
         }
+      },
+      onMeta: (meta) => {
         writeEvent('meta', meta);
       },
       onIntent: (info) => {
@@ -413,23 +551,34 @@ router.post('/chat', async (req: AuthRequest, res) => {
     writeEvent('done', result);
     if (!res.writableEnded) res.end();
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Error en MyStudent AI.';
-    const code = (error as { code?: string })?.code || 'AI_ERROR';
+    const errObj = error as Error & { code?: string; cycleRenewsAt?: string; creditsRemaining?: number };
+    const message = errObj?.message || 'Error en MyStudent AI.';
+    const code = errObj?.code || 'AI_ERROR';
+    const extra = errObj?.cycleRenewsAt ? { cycleRenewsAt: errObj.cycleRenewsAt } : {};
     if (!sseStarted && !res.headersSent) {
       const status =
         code === 'PLAN_FEATURE_LOCKED'
           ? 403
+          : code === 'DUPLICATE_IN_FLIGHT'
+          ? 409
           : code === 'INSUFFICIENT_CREDITS' ||
             code === 'DAILY_LIMIT_EXCEEDED' ||
             code === 'RATE_LIMIT_MINUTE' ||
-            code === 'CONCURRENT_LIMIT'
+            code === 'CONCURRENT_LIMIT' ||
+            code === 'QUEUE_TIMEOUT'
           ? 429
-          : code === 'AI_EMERGENCY_STOP' || code === 'AI_BUDGET_EXCEEDED' || code === 'OPERATION_DISABLED'
+          : code === 'AI_EMERGENCY_STOP' ||
+            code === 'AI_BUDGET_EXCEEDED' ||
+            code === 'PROVIDER_BUDGET_EXCEEDED' ||
+            code === 'OPERATION_BUDGET_EXCEEDED' ||
+            code === 'OPERATION_DISABLED' ||
+            code === 'AI_CIRCUITS_OPEN' ||
+            code === 'NO_ACTIVE_AI_PROVIDER'
           ? 503
           : 400;
-      res.status(status).json({ error: message, code });
+      res.status(status).json({ error: message, code, ...extra });
     } else if (!res.writableEnded) {
-      res.write(`event: error\ndata: ${JSON.stringify({ error: message, code })}\n\n`);
+      res.write(`event: error\ndata: ${JSON.stringify({ error: message, code, ...extra })}\n\n`);
       res.end();
     }
   } finally {
@@ -1016,15 +1165,35 @@ router.post('/study-plans/:id/sync-calendar', async (req: AuthRequest, res) => {
 // ==================== ADMIN AI CONTROL PANEL ROUTES ====================
 router.get('/admin/config', requireRole(['ADMIN', 'SUPERADMIN']), async (_req, res) => {
   try {
+    const schemaStatus = await getSmartStudySchemaStatus();
     const [catalog, plans, budgetRows] = await Promise.all([
       getAllAIOperationsAndModels(),
       db.select().from(aiPlanLimits),
-      db.select().from(aiBudgetConfig).where(eq(aiBudgetConfig.id, 'default')).limit(1),
+      schemaStatus.aiInfraV2
+        ? db.select().from(aiBudgetConfig).where(eq(aiBudgetConfig.id, 'default')).limit(1)
+        : db
+            .select({
+              id: aiBudgetConfig.id,
+              dailyBudgetUsd: aiBudgetConfig.dailyBudgetUsd,
+              monthlyBudgetUsd: aiBudgetConfig.monthlyBudgetUsd,
+              autoBlockOnExceed: aiBudgetConfig.autoBlockOnExceed,
+              emergencyStop: aiBudgetConfig.emergencyStop,
+              retentionDays: aiBudgetConfig.retentionDays,
+              alert50TriggeredAt: aiBudgetConfig.alert50TriggeredAt,
+              alert75TriggeredAt: aiBudgetConfig.alert75TriggeredAt,
+              alert90TriggeredAt: aiBudgetConfig.alert90TriggeredAt,
+              updatedAt: aiBudgetConfig.updatedAt,
+            })
+            .from(aiBudgetConfig)
+            .where(eq(aiBudgetConfig.id, 'default'))
+            .limit(1),
     ]);
     res.json({
       providers: catalog.providers,
       models: catalog.models,
       operations: catalog.operations,
+      ollamaConfig: catalog.ollamaConfig,
+      schemaMultiProviderReady: catalog.schemaMultiProviderReady,
       plans,
       budget: budgetRows[0] || null,
     });
@@ -1034,29 +1203,337 @@ router.get('/admin/config', requireRole(['ADMIN', 'SUPERADMIN']), async (_req, r
   }
 });
 
+router.get('/admin/infrastructure', requireRole(['ADMIN', 'SUPERADMIN']), async (req, res) => {
+  try {
+    const schemaStatus = await getSmartStudySchemaStatus();
+    const eventLimit = Math.min(150, Math.max(10, Number(req.query.eventLimit || 60)));
+    const [catalog, routerEvents, queue, analytics, budgetRows] = await Promise.all([
+      getAllAIOperationsAndModels(),
+      getRecentRouterEvents(eventLimit),
+      getAdminQueueOverview(),
+      getAdminAIAnalytics(),
+      schemaStatus.aiInfraV2
+        ? db.select().from(aiBudgetConfig).where(eq(aiBudgetConfig.id, 'default')).limit(1)
+        : db
+            .select({
+              id: aiBudgetConfig.id,
+              dailyBudgetUsd: aiBudgetConfig.dailyBudgetUsd,
+              monthlyBudgetUsd: aiBudgetConfig.monthlyBudgetUsd,
+              autoBlockOnExceed: aiBudgetConfig.autoBlockOnExceed,
+              emergencyStop: aiBudgetConfig.emergencyStop,
+              retentionDays: aiBudgetConfig.retentionDays,
+              alert50TriggeredAt: aiBudgetConfig.alert50TriggeredAt,
+              alert75TriggeredAt: aiBudgetConfig.alert75TriggeredAt,
+              alert90TriggeredAt: aiBudgetConfig.alert90TriggeredAt,
+              updatedAt: aiBudgetConfig.updatedAt,
+            })
+            .from(aiBudgetConfig)
+            .where(eq(aiBudgetConfig.id, 'default'))
+            .limit(1),
+    ]);
+
+    res.json({
+      schemaReady: schemaStatus.aiInfraV2,
+      schemaMultiProviderReady: catalog.schemaMultiProviderReady,
+      ollamaConfig: catalog.ollamaConfig,
+      providers: catalog.providers,
+      models: catalog.models,
+      operations: catalog.operations,
+      routerEvents,
+      queue,
+      analytics,
+      budget: budgetRows[0] || null,
+    });
+  } catch (error) {
+    console.error('GET /api/ai/admin/infrastructure error:', error);
+    res.status(500).json({ error: 'No se pudo cargar la telemetría de infraestructura de IA.' });
+  }
+});
+
+router.post(
+  '/admin/providers/:providerKey/reset-circuit',
+  requireRole(['ADMIN', 'SUPERADMIN']),
+  async (req: AuthRequest, res) => {
+    try {
+      const pk = String(req.params.providerKey) as AIProviderKey;
+      if (!ALL_AI_PROVIDER_KEYS.includes(pk)) {
+        return res.status(400).json({ error: 'Proveedor no reconocido.' });
+      }
+      const health = await resetProviderCircuit(pk);
+      await db.insert(adminLogs).values({
+        actorId: req.profile!.id,
+        action: 'AI_CIRCUIT_RESET',
+        targetType: 'AI_PROVIDER',
+        targetId: pk,
+        metadata: { circuitState: health.circuitState },
+      });
+      res.json({ providerKey: pk, health });
+    } catch (error) {
+      console.error('POST /api/ai/admin/providers/:key/reset-circuit error:', error);
+      res.status(500).json({ error: 'No se pudo reiniciar el circuit breaker.' });
+    }
+  }
+);
+
+router.post(
+  '/admin/providers/:providerKey/test',
+  requireRole(['ADMIN', 'SUPERADMIN']),
+  async (req: AuthRequest, res) => {
+    try {
+      const pk = String(req.params.providerKey) as AIProviderKey;
+      if (!ALL_AI_PROVIDER_KEYS.includes(pk)) {
+        return res.status(400).json({ error: 'Proveedor no reconocido.' });
+      }
+      const modelKey = typeof req.body?.modelKey === 'string' ? req.body.modelKey : undefined;
+      const result = await testAIProviderConnection(pk, modelKey);
+      await db.insert(adminLogs).values({
+        actorId: req.profile!.id,
+        action: 'AI_PROVIDER_TESTED',
+        targetType: 'AI_PROVIDER',
+        targetId: pk,
+        metadata: {
+          ok: result.ok,
+          latencyMs: result.latencyMs,
+          modelTested: result.modelTested || null,
+        },
+      });
+      res.json(result);
+    } catch (error) {
+      console.error('POST /api/ai/admin/providers/:key/test error:', error);
+      res.status(500).json({ error: 'No se pudo ejecutar la prueba de conexión del proveedor.' });
+    }
+  }
+);
+
+router.get('/admin/ollama/models', requireRole(['ADMIN', 'SUPERADMIN']), async (_req, res) => {
+  try {
+    const schemaStatus = await getSmartStudySchemaStatus();
+    await ensureOllamaConfigLoaded(schemaStatus.aiMultiProviderConfig);
+    const models = await discoverOllamaModels();
+    res.json({ models, ollamaConfig: getSanitizedOllamaConfig() });
+  } catch (error) {
+    res.status(400).json({
+      error: error instanceof Error ? error.message : 'No se pudieron obtener los modelos de Ollama.',
+    });
+  }
+});
+
+router.post('/admin/ollama/sync-models', requireRole(['ADMIN', 'SUPERADMIN']), async (req: AuthRequest, res) => {
+  try {
+    await ensureFallbackProvidersAndModelsSeeded();
+    const schemaStatus = await getSmartStudySchemaStatus();
+    await ensureOllamaConfigLoaded(schemaStatus.aiMultiProviderConfig);
+    const discovered = await discoverOllamaModels();
+    const requestedNames: string[] = Array.isArray(req.body?.modelNames)
+      ? (req.body.modelNames as unknown[]).map((n) => String(n).trim()).filter(Boolean)
+      : discovered.map((m) => m.name);
+
+    const uniqueNames: string[] = Array.from(new Set<string>(requestedNames)).slice(0, 30);
+    for (const modelName of uniqueNames) {
+      await db
+        .insert(aiModelConfig)
+        .values({
+          modelKey: modelName,
+          providerKey: 'ollama',
+          displayName: `${modelName} (Ollama)`,
+          tier: 'ECONOMY',
+          supportsVision: /llava|vision|llama3\.2-vision|minicpm-v|qwen2\.5vl/i.test(modelName),
+          supportsPdf: false,
+          supportsThinking: /deepseek-r1|qwq|thinking/i.test(modelName),
+          inputCostPer1mUsd: 0,
+          outputCostPer1mUsd: 0,
+          maxInputTokens: 64000,
+          maxOutputTokens: 4096,
+          isDefault: false,
+          enabled: true,
+          notes: 'Sincronizado automáticamente desde /api/tags de Ollama ($0 API externa)',
+        })
+        .onConflictDoNothing();
+    }
+
+    await db.insert(adminLogs).values({
+      actorId: req.profile!.id,
+      action: 'OLLAMA_MODELS_SYNCED',
+      targetType: 'AI_PROVIDER',
+      targetId: 'ollama',
+      metadata: { count: uniqueNames.length },
+    });
+
+    const models = await db
+      .select()
+      .from(aiModelConfig)
+      .where(eq(aiModelConfig.providerKey, 'ollama'));
+
+    res.json({ syncedCount: uniqueNames.length, models });
+  } catch (error) {
+    res.status(400).json({
+      error: error instanceof Error ? error.message : 'No se pudieron sincronizar los modelos de Ollama.',
+    });
+  }
+});
+
+router.post('/admin/queue/recover-stale', requireRole(['ADMIN', 'SUPERADMIN']), async (req: AuthRequest, res) => {
+  try {
+    const staleSeconds = Math.max(30, Number(req.body?.staleSeconds || 120));
+    const result = await recoverStaleJobs(staleSeconds);
+    await db.insert(adminLogs).values({
+      actorId: req.profile!.id,
+      action: 'AI_QUEUE_RECOVER_STALE',
+      targetType: 'AI_QUEUE',
+      targetId: 'global',
+      metadata: result,
+    });
+    res.json(result);
+  } catch (error) {
+    console.error('POST /api/ai/admin/queue/recover-stale error:', error);
+    res.status(500).json({ error: 'No se pudieron recuperar los trabajos bloqueados.' });
+  }
+});
+
+router.post('/admin/queue/:jobId/cancel', requireRole(['ADMIN', 'SUPERADMIN']), async (req: AuthRequest, res) => {
+  try {
+    const result = await cancelQueueJob(req.params.jobId, req.profile!.id, true);
+    res.json(result);
+  } catch (error) {
+    console.error('POST /api/ai/admin/queue/:jobId/cancel error:', error);
+    res.status(500).json({ error: 'No se pudo cancelar el trabajo en cola.' });
+  }
+});
+
+router.get('/admin/ledger', requireRole(['ADMIN', 'SUPERADMIN']), async (req, res) => {
+  try {
+    const limit = Math.min(150, Math.max(10, Number(req.query.limit || 60)));
+    const userId =
+      typeof req.query.userId === 'string' && req.query.userId.trim() ? req.query.userId.trim() : undefined;
+    const transactions = await getAdminCreditLedger(limit, userId);
+    res.json({ transactions });
+  } catch (error) {
+    console.error('GET /api/ai/admin/ledger error:', error);
+    res.status(500).json({ error: 'No se pudo cargar el ledger de créditos.' });
+  }
+});
+
 router.patch('/admin/providers/:providerKey', requireRole(['ADMIN', 'SUPERADMIN']), async (req: AuthRequest, res) => {
   try {
-    const { providerKey } = req.params;
+    const providerKey = String(req.params.providerKey) as AIProviderKey;
+    if (!ALL_AI_PROVIDER_KEYS.includes(providerKey)) {
+      return res.status(400).json({ error: 'Proveedor no reconocido.' });
+    }
+    await ensureFallbackProvidersAndModelsSeeded();
+    const schemaStatus = await getSmartStudySchemaStatus();
+
+    const updateFields: Record<string, unknown> = {
+      updatedAt: new Date(),
+    };
+    if (req.body.enabled !== undefined) updateFields.enabled = Boolean(req.body.enabled);
+    if (req.body.priority !== undefined) {
+      updateFields.priority = Math.max(1, Math.min(50, Math.round(Number(req.body.priority))));
+    }
+    if (req.body.privacyNotice !== undefined) {
+      updateFields.privacyNotice = String(req.body.privacyNotice).slice(0, 400);
+    }
+
+    let dbPersistenceWarning: string | null = null;
+    if (providerKey === 'ollama' && req.body.ollamaConfig && typeof req.body.ollamaConfig === 'object') {
+      await ensureOllamaConfigLoaded(schemaStatus.aiMultiProviderConfig);
+      const rawCfg = req.body.ollamaConfig as {
+        baseUrl?: string;
+        defaultModel?: string;
+        authToken?: string;
+        clearAuthToken?: boolean;
+      };
+
+      let normalizedUrl: string | undefined;
+      if (rawCfg.baseUrl !== undefined) {
+        const trimmedUrl = String(rawCfg.baseUrl).trim();
+        try {
+          normalizedUrl = trimmedUrl === '' ? '' : validateOllamaBaseUrl(trimmedUrl);
+        } catch (err) {
+          return res.status(400).json({
+            error: err instanceof Error ? err.message : 'URL de Ollama inválida.',
+          });
+        }
+      }
+
+      const clearAuth = Boolean(rawCfg.clearAuthToken);
+      const nextToken =
+        typeof rawCfg.authToken === 'string' && rawCfg.authToken.trim()
+          ? rawCfg.authToken.trim()
+          : undefined;
+
+      let existingConfig: Record<string, unknown> = {};
+      if (schemaStatus.aiMultiProviderConfig) {
+        const [cur] = await db
+          .select({ configJson: aiProviderConfig.configJson })
+          .from(aiProviderConfig)
+          .where(eq(aiProviderConfig.providerKey, 'ollama'))
+          .limit(1);
+        existingConfig = (cur?.configJson || {}) as Record<string, unknown>;
+      }
+
+      const nextDbConfig: Record<string, unknown> = {
+        ...existingConfig,
+        ...(normalizedUrl !== undefined ? { baseUrl: normalizedUrl } : {}),
+        ...(rawCfg.defaultModel !== undefined
+          ? { defaultModel: String(rawCfg.defaultModel).trim().slice(0, 120) || 'llama3.2' }
+          : {}),
+      };
+      if (clearAuth) {
+        delete nextDbConfig.authToken;
+      } else if (nextToken !== undefined) {
+        nextDbConfig.authToken = nextToken;
+      }
+
+      setOllamaRuntimeConfig({
+        ...(normalizedUrl !== undefined ? { baseUrl: normalizedUrl } : {}),
+        ...(rawCfg.defaultModel !== undefined ? { defaultModel: String(rawCfg.defaultModel) } : {}),
+        ...(nextToken !== undefined ? { authToken: nextToken } : {}),
+        clearAuthToken: clearAuth,
+        source: schemaStatus.aiMultiProviderConfig ? 'database' : 'env',
+      });
+
+      if (schemaStatus.aiMultiProviderConfig) {
+        updateFields.configJson = nextDbConfig;
+      } else {
+        dbPersistenceWarning =
+          'Configuración aplicada en memoria activa. Aplica la migración SQL 202601010021 para persistirla en PostgreSQL.';
+      }
+    }
+
     const [updated] = await db
       .update(aiProviderConfig)
-      .set({
-        ...(req.body.enabled !== undefined ? { enabled: Boolean(req.body.enabled) } : {}),
-        ...(req.body.priority !== undefined ? { priority: Number(req.body.priority) } : {}),
-        ...(req.body.privacyNotice !== undefined ? { privacyNotice: String(req.body.privacyNotice) } : {}),
-        updatedAt: new Date(),
-      })
+      .set(updateFields)
       .where(eq(aiProviderConfig.providerKey, providerKey))
-      .returning();
+      .returning({
+        providerKey: aiProviderConfig.providerKey,
+        displayName: aiProviderConfig.displayName,
+        enabled: aiProviderConfig.enabled,
+        priority: aiProviderConfig.priority,
+        privacyNotice: aiProviderConfig.privacyNotice,
+        updatedAt: aiProviderConfig.updatedAt,
+      });
 
     if (!updated) return res.status(404).json({ error: 'Proveedor no encontrado.' });
+
     await db.insert(adminLogs).values({
       actorId: req.profile!.id,
       action: 'AI_PROVIDER_UPDATED',
       targetType: 'AI_PROVIDER',
       targetId: providerKey,
-      metadata: { enabled: updated.enabled },
+      metadata: {
+        enabled: updated.enabled,
+        priority: updated.priority,
+        ...(providerKey === 'ollama' && req.body.ollamaConfig
+          ? { ollamaUpdated: true }
+          : {}),
+      },
     });
-    res.json({ provider: updated });
+
+    res.json({
+      provider: updated,
+      ...(providerKey === 'ollama' ? { ollamaConfig: getSanitizedOllamaConfig() } : {}),
+      ...(dbPersistenceWarning ? { warning: dbPersistenceWarning } : {}),
+    });
   } catch (error) {
     console.error('PATCH /api/ai/admin/providers/:key error:', error);
     res.status(500).json({ error: 'No se pudo actualizar el proveedor.' });
@@ -1172,6 +1649,7 @@ router.patch('/admin/plans/:planKey', requireRole(['ADMIN', 'SUPERADMIN']), asyn
 
 router.patch('/admin/budget', requireRole(['ADMIN', 'SUPERADMIN']), async (req: AuthRequest, res) => {
   try {
+    const schemaStatus = await getSmartStudySchemaStatus();
     const updates: Record<string, unknown> = { updatedAt: new Date() };
     if (req.body.dailyBudgetUsd !== undefined) {
       updates.dailyBudgetUsd = Math.max(0.1, Number(req.body.dailyBudgetUsd));
@@ -1192,6 +1670,43 @@ router.patch('/admin/budget', requireRole(['ADMIN', 'SUPERADMIN']), async (req: 
       updates.alert50TriggeredAt = null;
       updates.alert75TriggeredAt = null;
       updates.alert90TriggeredAt = null;
+    }
+
+    if (schemaStatus.aiInfraV2) {
+      if (req.body.providerBudgetsJson && typeof req.body.providerBudgetsJson === 'object') {
+        updates.providerBudgetsJson = req.body.providerBudgetsJson;
+      }
+      if (req.body.operationBudgetsJson && typeof req.body.operationBudgetsJson === 'object') {
+        updates.operationBudgetsJson = req.body.operationBudgetsJson;
+      }
+      if (req.body.calibrationNote !== undefined) {
+        updates.calibrationNote = String(req.body.calibrationNote).slice(0, 400);
+      }
+      if (req.body.dynamicPricingCalibrated !== undefined) {
+        updates.dynamicPricingCalibrated = Boolean(req.body.dynamicPricingCalibrated);
+      }
+      if (req.body.dynamicCreditPricingEnabled !== undefined) {
+        const wantEnable = Boolean(req.body.dynamicCreditPricingEnabled);
+        if (wantEnable) {
+          const [cur] = await db
+            .select({ dynamicPricingCalibrated: aiBudgetConfig.dynamicPricingCalibrated })
+            .from(aiBudgetConfig)
+            .where(eq(aiBudgetConfig.id, 'default'))
+            .limit(1);
+          const calibrated = Boolean(
+            updates.dynamicPricingCalibrated ?? cur?.dynamicPricingCalibrated ?? req.body.confirmCalibration
+          );
+          if (!calibrated) {
+            return res.status(400).json({
+              error:
+                'Los precios dinámicos por coste real no se pueden activar hasta completar la calibración oficial y confirmarla explícitamente.',
+              code: 'CALIBRATION_REQUIRED',
+            });
+          }
+          updates.dynamicPricingCalibrated = true;
+        }
+        updates.dynamicCreditPricingEnabled = wantEnable;
+      }
     }
 
     const [updated] = await db

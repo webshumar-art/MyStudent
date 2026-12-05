@@ -1651,6 +1651,22 @@ router.post('/:id/ai/stream', async (req: AuthRequest, res) => {
   const access = await requireActiveMember(roomId, userId);
   if (!access.ok) return res.status(access.status).json({ error: access.error });
 
+  const rawPrompt = String(req.body?.message ?? req.body?.prompt ?? '');
+  if (!rawPrompt.trim()) {
+    return res.status(400).json({ error: 'Escribe una consulta para MyStudent AI antes de enviarla.' });
+  }
+
+  const rawMode = req.body?.mode ?? req.body?.intent;
+  const rawMatIds = Array.isArray(req.body?.materialIds)
+    ? req.body.materialIds
+    : Array.isArray(req.body?.selectedMaterialIds)
+    ? req.body.selectedMaterialIds
+    : [];
+  const idempotencyKey =
+    typeof req.body?.idempotencyKey === 'string' && req.body.idempotencyKey.trim()
+      ? req.body.idempotencyKey.trim().slice(0, 100)
+      : undefined;
+
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
@@ -1658,12 +1674,16 @@ router.post('/:id/ai/stream', async (req: AuthRequest, res) => {
 
   const sendSse = (event: string, data: unknown) => {
     if (!res.writableEnded) {
-      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      const payload =
+        data && typeof data === 'object' && !Array.isArray(data)
+          ? { type: event, ...(data as Record<string, unknown>) }
+          : { type: event, data };
+      res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
     }
   };
 
   const controller = new AbortController();
-  req.on('close', () => {
+  res.on('close', () => {
     if (!res.writableEnded) controller.abort();
   });
 
@@ -1672,13 +1692,16 @@ router.post('/:id/ai/stream', async (req: AuthRequest, res) => {
       roomId,
       requesterUserId: userId,
       requesterDisplayName: req.profile!.displayName,
-      message: String(req.body.message || ''),
-      mode: req.body.mode ? String(req.body.mode) : undefined,
-      materialIds: Array.isArray(req.body.materialIds) ? req.body.materialIds.map(String) : [],
+      message: rawPrompt,
+      mode: rawMode ? String(rawMode) : undefined,
+      materialIds: rawMatIds.map(String),
+      idempotencyKey,
       signal: controller.signal,
+      onStatus: (statusUpdate) => sendSse('status', statusUpdate),
       onMeta: (meta) => sendSse('meta', meta),
       onDelta: (delta) => sendSse('delta', { delta }),
-      onWhiteboardLesson: (lesson, wbVersion) => sendSse('whiteboard', { lesson, wbVersion }),
+      onWhiteboardLesson: (lesson, wbVersion) =>
+        sendSse('whiteboard', { whiteboard: lesson, lesson, wbVersion }),
       onStructuredPayload: (payload) => sendSse('structured', payload),
     });
 
@@ -1690,16 +1713,55 @@ router.post('/:id/ai/stream', async (req: AuthRequest, res) => {
     sendSse('done', result);
     res.end();
   } catch (error) {
-    const errObj = error as Error & { code?: string };
+    const errObj = error as Error & { code?: string; cycleRenewsAt?: string };
     sendSse('error', {
       error: errObj.message || 'No se pudo completar la respuesta de MyStudent AI en la sala.',
       code: errObj.code || 'AI_ROOM_ERROR',
+      ...(errObj.cycleRenewsAt ? { cycleRenewsAt: errObj.cycleRenewsAt } : {}),
     });
     res.end();
   }
 });
 
-// 13. Collaborative Whiteboard (Optimistic Concurrency + Snapshots)
+// 13. Collaborative Whiteboard (Optimistic Concurrency + Atomic Element-Level LWW Merge + Snapshots)
+function mergeWhiteboardElements(
+  existing: Array<Record<string, unknown>>,
+  upserts: Array<Record<string, unknown>>,
+  deleteIds: string[]
+): Array<Record<string, unknown>> {
+  const deleteSet = new Set(deleteIds.filter((id) => typeof id === 'string' && id.length > 0));
+  const mergedMap = new Map<string, Record<string, unknown>>();
+  const order: string[] = [];
+
+  for (const el of existing) {
+    const id = typeof el?.id === 'string' ? el.id : '';
+    if (!id || deleteSet.has(id)) continue;
+    mergedMap.set(id, el);
+    order.push(id);
+  }
+
+  for (const up of upserts) {
+    const id = typeof up?.id === 'string' ? up.id : '';
+    if (!id) continue;
+    const prev = mergedMap.get(id);
+    if (!prev) {
+      mergedMap.set(id, up);
+      order.push(id);
+    } else {
+      const prevTs = Date.parse(String(prev.updatedAt || '')) || 0;
+      const upTs = Date.parse(String(up.updatedAt || '')) || Date.now();
+      if (upTs >= prevTs) {
+        mergedMap.set(id, up);
+      }
+    }
+  }
+
+  return order
+    .map((id) => mergedMap.get(id))
+    .filter((item): item is Record<string, unknown> => Boolean(item))
+    .slice(-400);
+}
+
 router.get('/:id/whiteboard', async (req: AuthRequest, res) => {
   try {
     const roomId = req.params.id;
@@ -1712,7 +1774,14 @@ router.get('/:id/whiteboard', async (req: AuthRequest, res) => {
       .where(eq(studyRoomWhiteboardStates.roomId, roomId))
       .limit(1);
 
-    res.json({ whiteboard: wb || null });
+    res.json({
+      whiteboard: wb
+        ? {
+            ...wb,
+            updatedAt: wb.updatedAt instanceof Date ? wb.updatedAt.toISOString() : String(wb.updatedAt),
+          }
+        : null,
+    });
   } catch {
     res.status(500).json({ error: 'No se pudo cargar la pizarra.' });
   }
@@ -1732,7 +1801,14 @@ router.put('/:id/whiteboard', async (req: AuthRequest, res) => {
     }
 
     const baseVersion = req.body.baseVersion !== undefined ? Number(req.body.baseVersion) : undefined;
-    const elementsJson = Array.isArray(req.body.elementsJson)
+    const hasDelta = Array.isArray(req.body.upsertElements) || Array.isArray(req.body.deleteIds);
+    const upsertElements = Array.isArray(req.body.upsertElements)
+      ? (req.body.upsertElements as Array<Record<string, unknown>>).slice(0, 100)
+      : [];
+    const deleteIds = Array.isArray(req.body.deleteIds)
+      ? (req.body.deleteIds as unknown[]).map(String).slice(0, 100)
+      : [];
+    const fullElementsJson = Array.isArray(req.body.elementsJson)
       ? req.body.elementsJson.slice(0, 400)
       : undefined;
     const aiBlocksJson = req.body.aiBlocksJson !== undefined ? req.body.aiBlocksJson : undefined;
@@ -1741,82 +1817,151 @@ router.put('/:id/whiteboard', async (req: AuthRequest, res) => {
         ? req.body.viewportJson
         : undefined;
 
-    const [current] = await db
-      .select()
-      .from(studyRoomWhiteboardStates)
-      .where(eq(studyRoomWhiteboardStates.roomId, roomId))
-      .limit(1);
+    let updatedRow: typeof studyRoomWhiteboardStates.$inferSelect | null = null;
 
-    if (!current) {
-      return res.status(404).json({ error: 'Estado de pizarra no inicializado.' });
-    }
+    if (hasDelta) {
+      // Atomic CAS loop merging deltas by element ID so simultaneous strokes never 409 or overwrite peers
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const [current] = await db
+          .select()
+          .from(studyRoomWhiteboardStates)
+          .where(eq(studyRoomWhiteboardStates.roomId, roomId))
+          .limit(1);
 
-    if (baseVersion !== undefined && Number.isFinite(baseVersion) && baseVersion !== current.version) {
-      return res.status(409).json({
-        conflict: true,
-        error: 'Otro participante acaba de actualizar la pizarra. Sincronizando cambios...',
-        currentState: {
-          ...current,
-          updatedAt: current.updatedAt.toISOString(),
-        },
-      });
-    }
+        if (!current) {
+          return res.status(404).json({ error: 'Estado de pizarra no inicializado.' });
+        }
 
-    const nextVersion = current.version + 1;
-    const updatedRows = await db
-      .update(studyRoomWhiteboardStates)
-      .set({
-        ...(elementsJson !== undefined ? { elementsJson } : {}),
-        ...(aiBlocksJson !== undefined ? { aiBlocksJson } : {}),
-        ...(viewportJson !== undefined ? { viewportJson } : {}),
-        version: nextVersion,
-        updatedBy: userId,
-        updatedAt: new Date(),
-      })
-      .where(
-        and(
-          eq(studyRoomWhiteboardStates.roomId, roomId),
-          eq(studyRoomWhiteboardStates.version, current.version)
-        )
-      )
-      .returning();
+        const existingElements = Array.isArray(current.elementsJson)
+          ? (current.elementsJson as Array<Record<string, unknown>>)
+          : [];
+        const mergedElements = mergeWhiteboardElements(existingElements, upsertElements, deleteIds);
+        const nextVersion = current.version + 1;
 
-    if (updatedRows.length === 0) {
-      const [latest] = await db
+        const updatedRows = await db
+          .update(studyRoomWhiteboardStates)
+          .set({
+            elementsJson: mergedElements,
+            ...(aiBlocksJson !== undefined ? { aiBlocksJson } : {}),
+            ...(viewportJson !== undefined ? { viewportJson } : {}),
+            version: nextVersion,
+            updatedBy: userId,
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(studyRoomWhiteboardStates.roomId, roomId),
+              eq(studyRoomWhiteboardStates.version, current.version)
+            )
+          )
+          .returning();
+
+        if (updatedRows.length > 0) {
+          updatedRow = updatedRows[0];
+          break;
+        }
+      }
+
+      if (!updatedRow) {
+        const [latest] = await db
+          .select()
+          .from(studyRoomWhiteboardStates)
+          .where(eq(studyRoomWhiteboardStates.roomId, roomId))
+          .limit(1);
+        return res.status(409).json({
+          conflict: true,
+          error: 'Conflicto de edición simultánea detectado. Sincronizando...',
+          currentState: latest
+            ? { ...latest, updatedAt: latest.updatedAt.toISOString() }
+            : null,
+        });
+      }
+    } else {
+      const [current] = await db
         .select()
         .from(studyRoomWhiteboardStates)
         .where(eq(studyRoomWhiteboardStates.roomId, roomId))
         .limit(1);
-      return res.status(409).json({
-        conflict: true,
-        error: 'Conflicto de edición simultánea detectado. Sincronizando...',
-        currentState: latest,
-      });
+
+      if (!current) {
+        return res.status(404).json({ error: 'Estado de pizarra no inicializado.' });
+      }
+
+      if (baseVersion !== undefined && Number.isFinite(baseVersion) && baseVersion !== current.version) {
+        return res.status(409).json({
+          conflict: true,
+          error: 'Otro participante acaba de actualizar la pizarra. Sincronizando cambios...',
+          currentState: {
+            ...current,
+            updatedAt: current.updatedAt.toISOString(),
+          },
+        });
+      }
+
+      const nextVersion = current.version + 1;
+      const updatedRows = await db
+        .update(studyRoomWhiteboardStates)
+        .set({
+          ...(fullElementsJson !== undefined ? { elementsJson: fullElementsJson } : {}),
+          ...(aiBlocksJson !== undefined ? { aiBlocksJson } : {}),
+          ...(viewportJson !== undefined ? { viewportJson } : {}),
+          version: nextVersion,
+          updatedBy: userId,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(studyRoomWhiteboardStates.roomId, roomId),
+            eq(studyRoomWhiteboardStates.version, current.version)
+          )
+        )
+        .returning();
+
+      if (updatedRows.length === 0) {
+        const [latest] = await db
+          .select()
+          .from(studyRoomWhiteboardStates)
+          .where(eq(studyRoomWhiteboardStates.roomId, roomId))
+          .limit(1);
+        return res.status(409).json({
+          conflict: true,
+          error: 'Conflicto de edición simultánea detectado. Sincronizando...',
+          currentState: latest
+            ? { ...latest, updatedAt: latest.updatedAt.toISOString() }
+            : null,
+        });
+      }
+
+      updatedRow = updatedRows[0];
     }
 
-    const updated = updatedRows[0];
     await db
       .update(studyRooms)
       .set({ lastActivityAt: new Date(), updatedAt: new Date() })
       .where(eq(studyRooms.id, roomId));
 
+    const formattedState = {
+      ...updatedRow,
+      updatedAt: updatedRow.updatedAt.toISOString(),
+    };
+
     broadcastToRoom(roomId, {
       type: 'room:wb:update',
       payload: {
         roomId,
-        version: updated.version,
-        elementsJson: updated.elementsJson,
-        aiBlocksJson: updated.aiBlocksJson,
+        version: updatedRow.version,
+        elementsJson: updatedRow.elementsJson,
+        aiBlocksJson: updatedRow.aiBlocksJson,
+        viewportJson: updatedRow.viewportJson,
         updatedBy: userId,
         updatedByName: req.profile!.displayName,
+        updatedAt: formattedState.updatedAt,
+        state: formattedState,
       },
     });
 
     res.json({
-      whiteboard: {
-        ...updated,
-        updatedAt: updated.updatedAt.toISOString(),
-      },
+      whiteboard: formattedState,
     });
   } catch (error) {
     console.error('PUT /api/study-rooms/:id/whiteboard error:', error);
@@ -1852,7 +1997,7 @@ router.post('/:id/whiteboard/clear', async (req: AuthRequest, res) => {
       });
     }
 
-    const clearAi = req.body.clearAiBlocks !== false;
+    const clearAi = req.body.clearAi !== false && req.body.clearAiBlocks !== false;
     const [updated] = await db
       .update(studyRoomWhiteboardStates)
       .set({
@@ -1865,19 +2010,27 @@ router.post('/:id/whiteboard/clear', async (req: AuthRequest, res) => {
       .where(eq(studyRoomWhiteboardStates.roomId, roomId))
       .returning();
 
+    const formattedState = {
+      ...updated,
+      updatedAt: updated.updatedAt.toISOString(),
+    };
+
     broadcastToRoom(roomId, {
-      type: 'room:wb:update',
+      type: 'room:wb:cleared',
       payload: {
         roomId,
         version: updated.version,
         elementsJson: updated.elementsJson,
         aiBlocksJson: updated.aiBlocksJson,
+        viewportJson: updated.viewportJson,
         updatedBy: userId,
         updatedByName: req.profile!.displayName,
+        updatedAt: formattedState.updatedAt,
+        state: formattedState,
       },
     });
 
-    res.json({ whiteboard: updated });
+    res.json({ whiteboard: formattedState });
   } catch {
     res.status(500).json({ error: 'No se pudo limpiar la pizarra.' });
   }
@@ -1999,6 +2152,11 @@ router.post('/:id/whiteboard/snapshots/:snapId/restore', async (req: AuthRequest
       .where(eq(studyRoomWhiteboardStates.roomId, roomId))
       .returning();
 
+    const formattedState = {
+      ...updated,
+      updatedAt: updated.updatedAt.toISOString(),
+    };
+
     broadcastToRoom(roomId, {
       type: 'room:wb:update',
       payload: {
@@ -2006,12 +2164,15 @@ router.post('/:id/whiteboard/snapshots/:snapId/restore', async (req: AuthRequest
         version: updated.version,
         elementsJson: updated.elementsJson,
         aiBlocksJson: updated.aiBlocksJson,
+        viewportJson: updated.viewportJson,
         updatedBy: userId,
         updatedByName: req.profile!.displayName,
+        updatedAt: formattedState.updatedAt,
+        state: formattedState,
       },
     });
 
-    res.json({ whiteboard: updated });
+    res.json({ whiteboard: formattedState });
   } catch {
     res.status(500).json({ error: 'No se pudo restaurar la versión.' });
   }
@@ -2414,6 +2575,7 @@ router.post('/:id/challenges/:chalId/submit', async (req: AuthRequest, res) => {
 
     const questions = chal.questionsJson as unknown as RoomChallengeQuestion[];
     const graded = await gradeRoomChallengeAttempt({
+      roomId,
       requesterUserId: userId,
       challengeTitle: chal.title,
       questions,

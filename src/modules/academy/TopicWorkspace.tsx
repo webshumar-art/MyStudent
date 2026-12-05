@@ -10,7 +10,9 @@ import {
   HelpCircle,
   Layers,
   Lightbulb,
+  MessageSquare,
   Play,
+  Presentation,
   RotateCw,
   Sparkles,
   Target,
@@ -609,6 +611,69 @@ export function TopicWorkspace({ topicSlug, initialMode = 'study', onBack }: Top
           <p className="text-sm text-slate-600 dark:text-slate-300 max-w-3xl leading-relaxed">
             {topic.description}
           </p>
+
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => {
+                const facts = (topic.keyFacts || [])
+                  .slice(0, 4)
+                  .map((k) => `- ${k.title}: ${k.detail}`)
+                  .join('\n');
+                window.dispatchEvent(
+                  new CustomEvent('mystudent:navigate', {
+                    detail: {
+                      route: 'ai',
+                      aiTool: 'whiteboard',
+                      aiPrompt: `Explícame paso a paso en la pizarra el tema "${topic.title}" (${
+                        topic.subject?.title || 'Academy'
+                      }).\n\n${facts || topic.description}`,
+                    },
+                  })
+                );
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl liquid-btn-primary px-3 py-1.5 text-xs font-semibold text-white"
+            >
+              <Presentation className="w-3.5 h-3.5" />
+              <span>Explicar en Pizarra IA</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                window.dispatchEvent(
+                  new CustomEvent('mystudent:navigate', {
+                    detail: {
+                      route: 'ai',
+                      aiTool: 'chat',
+                      aiPrompt: `Tengo dudas sobre el tema "${topic.title}" (${
+                        topic.subject?.title || 'Academy'
+                      }): ${topic.description}`,
+                    },
+                  })
+                )
+              }
+              className="inline-flex items-center gap-1.5 rounded-xl glass-control px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-white/90 dark:hover:bg-slate-800"
+            >
+              <MessageSquare className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+              <span>Tutor IA</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                window.dispatchEvent(
+                  new CustomEvent('mystudent:navigate', {
+                    detail: { route: 'study', subTab: 'focus' },
+                  })
+                )
+              }
+              className="inline-flex items-center gap-1.5 rounded-xl glass-control px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-white/90 dark:hover:bg-slate-800"
+            >
+              <Clock className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+              <span>Ir a Estudiar</span>
+            </button>
+          </div>
         </div>
 
         {/* Study Modes Navigation */}

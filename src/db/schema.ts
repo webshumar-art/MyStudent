@@ -104,6 +104,7 @@ export const subjects = pgTable(
     teacher: text('teacher').notNull().default(''),
     classroom: text('classroom').notNull().default(''),
     description: text('description').notNull().default(''),
+    topicsJson: jsonb('topics_json').$type<string[]>().notNull().default([]),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   },
@@ -124,6 +125,10 @@ export const tasks = pgTable(
     dueDate: timestamp('due_date', { withTimezone: true }),
     priority: text('priority').notNull().default('MEDIUM'), // LOW | MEDIUM | HIGH
     status: text('status').notNull().default('PENDING'), // PENDING | IN_PROGRESS | COMPLETED
+    subtasksJson: jsonb('subtasks_json')
+      .$type<Array<{ id: string; title: string; done: boolean }>>()
+      .notNull()
+      .default([]),
     completedAt: timestamp('completed_at', { withTimezone: true }),
     xpAwarded: boolean('xp_awarded').notNull().default(false),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
@@ -149,6 +154,11 @@ export const exams = pgTable(
     examTime: text('exam_time'),
     description: text('description').notNull().default(''),
     syllabus: text('syllabus').notNull().default(''),
+    topicsJson: jsonb('topics_json')
+      .$type<Array<{ id: string; title: string; done: boolean }>>()
+      .notNull()
+      .default([]),
+    linkedGradeId: uuid('linked_grade_id'),
     prepStatus: text('prep_status').notNull().default('NOT_STARTED'), // NOT_STARTED | IN_PROGRESS | READY
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
@@ -188,6 +198,8 @@ export const notes = pgTable(
     subjectId: uuid('subject_id').references(() => subjects.id, { onDelete: 'set null' }),
     title: text('title').notNull(),
     content: text('content').notNull().default(''),
+    summary: text('summary').notNull().default(''),
+    studyStatus: text('study_status').notNull().default('RAW'), // RAW | REVIEWED | MASTERED
     category: text('category').notNull().default('General'),
     attachmentUrl: text('attachment_url'),
     attachmentName: text('attachment_name'),
@@ -1257,6 +1269,10 @@ export const notificationPreferences = pgTable('notification_preferences', {
   events: boolean('events').notNull().default(true),
   challenges: boolean('challenges').notNull().default(true),
   securityAlerts: boolean('security_alerts').notNull().default(true),
+  roomActivity: boolean('room_activity').notNull().default(true),
+  quietHoursStart: text('quiet_hours_start'),
+  quietHoursEnd: text('quiet_hours_end'),
+  timezone: text('timezone').notNull().default('Europe/Madrid'),
   unsubscribedOptionalEmails: boolean('unsubscribed_optional_emails').notNull().default(false),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
@@ -1271,6 +1287,8 @@ export const notificationDeliveries = pgTable(
     category: text('category').notNull().default('SYSTEM'),
     status: text('status').notNull(), // SENT | DELIVERED | FAILED | SKIPPED
     providerMessageId: text('provider_message_id'),
+    dedupKey: text('dedup_key'),
+    retryCount: integer('retry_count').notNull().default(0),
     errorMessage: text('error_message'),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   },
@@ -2311,11 +2329,12 @@ export const adminAnnouncementRecipients = pgTable(
 
 // 91. AI Provider Config (Server-only enablement & routing flags; API keys stay in process.env)
 export const aiProviderConfig = pgTable('ai_provider_config', {
-  providerKey: text('provider_key').primaryKey(), // gemini | openai
+  providerKey: text('provider_key').primaryKey(), // gemini | openai | groq | cerebras | anthropic | mistral | cloudflare | openrouter | ollama
   displayName: text('display_name').notNull(),
   enabled: boolean('enabled').notNull().default(true),
   priority: integer('priority').notNull().default(1),
   privacyNotice: text('privacy_notice').notNull().default(''),
+  configJson: jsonb('config_json').$type<Record<string, unknown>>().notNull().default({}),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
@@ -2400,13 +2419,19 @@ export const aiCreditTransactions = pgTable(
       .references(() => profiles.id, { onDelete: 'cascade' }),
     delta: integer('delta').notNull(),
     balanceAfter: integer('balance_after').notNull(),
-    txType: text('tx_type').notNull(), // CYCLE_RESET | CONSUME | REFUND | ADMIN_ADJUST
+    txType: text('tx_type').notNull(), // RESERVE | SETTLE | RELEASE | REFUND | CYCLE_RESET | CONSUME | ADMIN_ADJUST
     operationKey: text('operation_key').notNull().default('system'),
     referenceId: text('reference_id'),
+    idempotencyKey: text('idempotency_key'),
+    roomId: uuid('room_id'),
+    reservationStatus: text('reservation_status').notNull().default('SETTLED'), // RESERVED | SETTLED | RELEASED | REFUNDED
     reason: text('reason').notNull().default(''),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   },
-  (table) => [index('ai_credit_tx_user_created_idx').on(table.userId, table.createdAt)]
+  (table) => [
+    index('ai_credit_tx_user_created_idx').on(table.userId, table.createdAt),
+    index('ai_credit_tx_idempotency_idx').on(table.userId, table.idempotencyKey),
+  ]
 );
 
 // 97. AI Conversations
@@ -2418,15 +2443,20 @@ export const aiConversations = pgTable(
       .notNull()
       .references(() => profiles.id, { onDelete: 'cascade' }),
     subjectId: uuid('subject_id').references(() => subjects.id, { onDelete: 'set null' }),
+    scope: text('scope').notNull().default('PERSONAL'), // PERSONAL | STUDY_ROOM
+    roomId: uuid('room_id'),
     title: text('title').notNull().default('Nueva conversación'),
-    mode: text('mode').notNull().default('TUTOR'), // TUTOR | HOMEWORK
+    mode: text('mode').notNull().default('TUTOR'), // TUTOR | HOMEWORK | GROUP_ROOM
     educationLevel: text('education_level').notNull().default(''),
     course: text('course').notNull().default(''),
     lastMessageAt: timestamp('last_message_at', { withTimezone: true }).defaultNow().notNull(),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   },
-  (table) => [index('ai_conversations_user_last_idx').on(table.userId, table.lastMessageAt)]
+  (table) => [
+    index('ai_conversations_user_last_idx').on(table.userId, table.lastMessageAt),
+    index('ai_conversations_scope_room_idx').on(table.scope, table.roomId),
+  ]
 );
 
 // 98. AI Messages
@@ -2592,6 +2622,9 @@ export const aiUsageLogs = pgTable(
     userId: uuid('user_id')
       .notNull()
       .references(() => profiles.id, { onDelete: 'cascade' }),
+    initiatorUserId: uuid('initiator_user_id'),
+    roomId: uuid('room_id'),
+    queueJobId: uuid('queue_job_id'),
     operationKey: text('operation_key').notNull(),
     providerKey: text('provider_key').notNull(),
     modelKey: text('model_key').notNull(),
@@ -2600,6 +2633,9 @@ export const aiUsageLogs = pgTable(
     estimatedCostUsd: doublePrecision('estimated_cost_usd').notNull().default(0),
     creditsCharged: integer('credits_charged').notNull().default(0),
     latencyMs: integer('latency_ms').notNull().default(0),
+    attempts: integer('attempts').notNull().default(1),
+    fallbackUsed: boolean('fallback_used').notNull().default(false),
+    finishReason: text('finish_reason').notNull().default(''),
     status: text('status').notNull().default('SUCCESS'), // SUCCESS | ERROR | ABORTED
     errorCode: text('error_code').notNull().default(''),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
@@ -2616,6 +2652,19 @@ export const aiBudgetConfig = pgTable('ai_budget_config', {
   id: text('id').primaryKey(), // 'default'
   dailyBudgetUsd: doublePrecision('daily_budget_usd').notNull().default(5.0),
   monthlyBudgetUsd: doublePrecision('monthly_budget_usd').notNull().default(50.0),
+  providerBudgetsJson: jsonb('provider_budgets_json')
+    .$type<Record<string, { dailyUsd?: number; monthlyUsd?: number; enabled?: boolean }>>()
+    .notNull()
+    .default({}),
+  operationBudgetsJson: jsonb('operation_budgets_json')
+    .$type<Record<string, { dailyUsd?: number; maxCreditsPerDay?: number; enabled?: boolean }>>()
+    .notNull()
+    .default({}),
+  dynamicCreditPricingEnabled: boolean('dynamic_credit_pricing_enabled').notNull().default(false),
+  dynamicPricingCalibrated: boolean('dynamic_pricing_calibrated').notNull().default(false),
+  calibrationNote: text('calibration_note')
+    .notNull()
+    .default('Tarifa fija por operación activa hasta calibración con telemetría real.'),
   autoBlockOnExceed: boolean('auto_block_on_exceed').notNull().default(true),
   emergencyStop: boolean('emergency_stop').notNull().default(false),
   retentionDays: integer('retention_days').notNull().default(90),
@@ -2624,6 +2673,88 @@ export const aiBudgetConfig = pgTable('ai_budget_config', {
   alert90TriggeredAt: timestamp('alert_90_triggered_at', { withTimezone: true }),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
+
+// 105b. AI Provider Health & Circuit Breaker State
+export const aiProviderHealth = pgTable('ai_provider_health', {
+  providerKey: text('provider_key').primaryKey(), // gemini | openai | groq | cerebras | anthropic | mistral | cloudflare | openrouter | ollama
+  circuitState: text('circuit_state').notNull().default('CLOSED'), // CLOSED | OPEN | HALF_OPEN
+  consecutiveFailures: integer('consecutive_failures').notNull().default(0),
+  totalRequests: integer('total_requests').notNull().default(0),
+  totalFailures: integer('total_failures').notNull().default(0),
+  totalFallbacks: integer('total_fallbacks').notNull().default(0),
+  avgLatencyMs: integer('avg_latency_ms').notNull().default(0),
+  lastErrorCode: text('last_error_code').notNull().default(''),
+  lastErrorMessage: text('last_error_message').notNull().default(''),
+  lastFailureAt: timestamp('last_failure_at', { withTimezone: true }),
+  lastSuccessAt: timestamp('last_success_at', { withTimezone: true }),
+  openedAt: timestamp('opened_at', { withTimezone: true }),
+  cooldownUntil: timestamp('cooldown_until', { withTimezone: true }),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+// 105c. AI Persistent Smart Queue Jobs
+export const aiQueueJobs = pgTable(
+  'ai_queue_jobs',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => profiles.id, { onDelete: 'cascade' }),
+    initiatorUserId: uuid('initiator_user_id')
+      .notNull()
+      .references(() => profiles.id, { onDelete: 'cascade' }),
+    roomId: uuid('room_id'),
+    operationKey: text('operation_key').notNull(),
+    scope: text('scope').notNull().default('PERSONAL'), // PERSONAL | STUDY_ROOM | DAILY_LOG
+    idempotencyKey: text('idempotency_key').notNull(),
+    status: text('status').notNull().default('RECEIVED'), // RECEIVED | VALIDATING | QUEUED | PROCESSING | RECOVERING | COMPLETED | FAILED | CANCELLED | EXPIRED
+    priority: integer('priority').notNull().default(50),
+    providerKey: text('provider_key').notNull().default(''),
+    modelKey: text('model_key').notNull().default(''),
+    attempts: integer('attempts').notNull().default(0),
+    maxAttempts: integer('max_attempts').notNull().default(3),
+    errorCode: text('error_code').notNull().default(''),
+    errorMessage: text('error_message').notNull().default(''),
+    queuedAt: timestamp('queued_at', { withTimezone: true }).defaultNow().notNull(),
+    startedAt: timestamp('started_at', { withTimezone: true }),
+    heartbeatAt: timestamp('heartbeat_at', { withTimezone: true }),
+    completedAt: timestamp('completed_at', { withTimezone: true }),
+    expiresAt: timestamp('expires_at', { withTimezone: true }),
+    metadataJson: jsonb('metadata_json').$type<Record<string, unknown>>().notNull().default({}),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('ai_queue_jobs_user_idempotency_idx').on(table.userId, table.idempotencyKey),
+    index('ai_queue_jobs_status_priority_idx').on(table.status, table.priority, table.createdAt),
+    index('ai_queue_jobs_room_status_idx').on(table.roomId, table.status),
+  ]
+);
+
+// 105d. AI Router & Fallback Events Telemetry (zero private prompt text)
+export const aiRouterEvents = pgTable(
+  'ai_router_events',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    queueJobId: uuid('queue_job_id'),
+    userId: uuid('user_id').references(() => profiles.id, { onDelete: 'set null' }),
+    roomId: uuid('room_id'),
+    operationKey: text('operation_key').notNull(),
+    eventType: text('event_type').notNull(), // SELECTED | RETRY | FALLBACK | CIRCUIT_OPEN | CIRCUIT_HALF_OPEN | CIRCUIT_CLOSE | MIDSTREAM_ABORT | CANCELLED
+    fromProvider: text('from_provider').notNull().default(''),
+    fromModel: text('from_model').notNull().default(''),
+    toProvider: text('to_provider').notNull().default(''),
+    toModel: text('to_model').notNull().default(''),
+    attempt: integer('attempt').notNull().default(1),
+    reason: text('reason').notNull().default(''),
+    latencyMs: integer('latency_ms').notNull().default(0),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('ai_router_events_created_idx').on(table.createdAt),
+    index('ai_router_events_type_created_idx').on(table.eventType, table.createdAt),
+  ]
+);
 
 // ==================== BILLING, PLANS, SUBSCRIPTIONS & PAYMENTS (106-111) ====================
 
@@ -3158,5 +3289,93 @@ export const studyRoomEvents = pgTable(
   },
   (table) => [index('study_room_events_room_created_idx').on(table.roomId, table.createdAt)]
 );
+
+// 124. Audio Tracks (Catálogo global persistente de música de estudio)
+export const audioTracks = pgTable(
+  'audio_tracks',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    slug: text('slug').notNull().unique(),
+    title: text('title').notNull(),
+    artist: text('artist').notNull().default('MyStudent Sound Lab'),
+    category: text('category').notNull().default('Lo-fi'), // Lo-fi | Piano | Ambient | Lluvia | Naturaleza | Concentración | Energía
+    sourceUrl: text('source_url').notNull(),
+    coverUrl: text('cover_url'),
+    licenseType: text('license_type').notNull().default('ORIGINAL_PLATFORM'), // ORIGINAL_PLATFORM | CC0 | LICENSED
+    licenseNote: text('license_note').notNull().default('Composición original libre de derechos de MyStudent'),
+    durationSeconds: integer('duration_seconds').notNull().default(16),
+    bpm: integer('bpm'),
+    energyLevel: integer('energy_level').notNull().default(2), // 1..5
+    recommendedMode: text('recommended_mode').notNull().default('study'), // study | focus | rest
+    isActive: boolean('is_active').notNull().default(true),
+    isFeatured: boolean('is_featured').notNull().default(false),
+    displayOrder: integer('display_order').notNull().default(0),
+    playCount: integer('play_count').notNull().default(0),
+    createdBy: uuid('created_by').references(() => profiles.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('audio_tracks_category_active_idx').on(table.category, table.isActive, table.displayOrder),
+  ]
+);
+
+// 125. Audio Playlists (Listas curadas oficiales de MyStudent)
+export const audioPlaylists = pgTable('audio_playlists', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  slug: text('slug').notNull().unique(),
+  title: text('title').notNull(),
+  description: text('description').notNull().default(''),
+  category: text('category').notNull().default('Concentración'),
+  accentColor: text('accent_color').notNull().default('#2563EB'),
+  isOfficial: boolean('is_official').notNull().default(true),
+  isActive: boolean('is_active').notNull().default(true),
+  displayOrder: integer('display_order').notNull().default(0),
+  createdBy: uuid('created_by').references(() => profiles.id, { onDelete: 'set null' }),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+// 126. Audio Playlist Tracks (Relación ordenada)
+export const audioPlaylistTracks = pgTable(
+  'audio_playlist_tracks',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    playlistId: uuid('playlist_id')
+      .notNull()
+      .references(() => audioPlaylists.id, { onDelete: 'cascade' }),
+    trackId: uuid('track_id')
+      .notNull()
+      .references(() => audioTracks.id, { onDelete: 'cascade' }),
+    position: integer('position').notNull().default(0),
+    addedAt: timestamp('added_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('audio_playlist_tracks_unique_idx').on(table.playlistId, table.trackId),
+    index('audio_playlist_tracks_order_idx').on(table.playlistId, table.position),
+  ]
+);
+
+// 127. User Audio & Sound Preferences
+export const userAudioPreferences = pgTable('user_audio_preferences', {
+  userId: uuid('user_id')
+    .primaryKey()
+    .references(() => profiles.id, { onDelete: 'cascade' }),
+  musicVolume: integer('music_volume').notNull().default(45), // 0..100
+  sfxEnabled: boolean('sfx_enabled').notNull().default(true),
+  sfxVolume: integer('sfx_volume').notNull().default(40), // 0..100
+  autoSyncPomodoro: boolean('auto_sync_pomodoro').notNull().default(false),
+  voiceCoexistenceMode: text('voice_coexistence_mode').notNull().default('DUCK'), // DUCK | PAUSE | INDEPENDENT
+  shuffleEnabled: boolean('shuffle_enabled').notNull().default(false),
+  repeatMode: text('repeat_mode').notNull().default('ALL'), // OFF | ONE | ALL
+  lastTrackSlug: text('last_track_slug'),
+  lastPlaylistSlug: text('last_playlist_slug'),
+  ambientMixJson: jsonb('ambient_mix_json')
+    .$type<Record<string, number>>()
+    .notNull()
+    .default({}),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
 
 

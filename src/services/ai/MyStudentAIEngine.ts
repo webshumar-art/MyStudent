@@ -13,18 +13,16 @@ import {
   subjects,
   tasks,
 } from '../../db/schema.ts';
-import {
-  finalizeReservation,
-  reserveCreditsForOperation,
-} from './AICreditService.ts';
+import { executeGatewayStream, executeGatewayText } from './AIGateway.ts';
 import { resolveOwnedDocuments } from './AIFileProcessor.ts';
 import { resolveModelForOperation } from './AIModelRouter.ts';
-import { recordUsageAndEvaluateBudget } from './AIUsageService.ts';
 import { getUserEntitlements } from '../billing/PlanEntitlementService.ts';
 import { getSmartStudySchemaStatus } from '../smartStudySchema.ts';
 import type {
   AcademicContextSnapshot,
   AIChatHistoryItem,
+  AIGatewayResult,
+  AIGatewayStatusUpdate,
   AIOperationKey,
   AIStructuredPayload,
   ResolvedDocumentInput,
@@ -330,11 +328,15 @@ export async function streamTutorChat(params: {
   requestedIntent?: UnifiedAIIntent | string | null;
   documentIds?: string[];
   noteIds?: string[];
+  idempotencyKey?: string;
   signal: AbortSignal;
+  onStatus?: (update: AIGatewayStatusUpdate) => void;
   onMeta: (meta: {
     conversationId: string;
     userMessageId: string;
     modelUsed: string;
+    providerKey?: string;
+    jobId?: string | null;
     creditsCharged: number;
     creditsRemaining: number;
     intent?: UnifiedAIIntent;
@@ -350,7 +352,12 @@ export async function streamTutorChat(params: {
   assistantMessageId: string;
   intent: UnifiedAIIntent;
   modelUsed: string;
+  providerKey?: string;
+  jobId?: string | null;
+  attempts?: number;
+  fallbackUsed?: boolean;
   creditsCharged: number;
+  creditsRemaining?: number;
   inputTokens: number;
   outputTokens: number;
   aborted: boolean;
@@ -378,7 +385,7 @@ export async function streamTutorChat(params: {
     hasDocuments: docs.length > 0,
   });
 
-  // Verify or create conversation
+  // Verify or create personal conversation
   let convId = params.conversationId;
   if (convId) {
     const [existingConv] = await db
@@ -389,20 +396,28 @@ export async function streamTutorChat(params: {
     if (!existingConv) {
       throw new Error('Conversación no encontrada.');
     }
+    if (schemaStatus.aiConvScoped && (existingConv as { scope?: string }).scope === 'STUDY_ROOM') {
+      throw new Error('Esta conversación pertenece a una sala de estudio.');
+    }
   } else {
     const autoTitle =
       effectivePrompt.replace(/\s+/g, ' ').slice(0, 56) +
       (effectivePrompt.length > 56 ? '...' : '');
+    const convValues: Record<string, unknown> = {
+      userId: params.userId,
+      subjectId: params.subjectId || null,
+      title: autoTitle || 'Nueva conversación',
+      mode: intent === 'WHITEBOARD' ? 'HOMEWORK' : 'TUTOR',
+      educationLevel: ctx.educationLevel,
+      course: ctx.course,
+    };
+    if (schemaStatus.aiConvScoped) {
+      convValues.scope = 'PERSONAL';
+      convValues.roomId = null;
+    }
     const [createdConv] = await db
       .insert(aiConversations)
-      .values({
-        userId: params.userId,
-        subjectId: params.subjectId || null,
-        title: autoTitle || 'Nueva conversación',
-        mode: intent === 'WHITEBOARD' ? 'HOMEWORK' : 'TUTOR',
-        educationLevel: ctx.educationLevel,
-        course: ctx.course,
-      })
+      .values(convValues as typeof aiConversations.$inferInsert)
       .returning();
     convId = createdConv.id;
   }
@@ -643,46 +658,27 @@ export async function streamTutorChat(params: {
     }
   }
 
-  // Conversational TUTOR or streaming WHITEBOARD
-  const entitlements = await getUserEntitlements(params.userId);
-  const routed = await resolveModelForOperation({
-    operationKey,
-    documents: docs,
-    allowedModelTiers: entitlements.features.allowedModelTiers,
-  });
-
-  const reservation = await reserveCreditsForOperation(params.userId, operationKey);
-  const startedAt = Date.now();
-  let fullReply = '';
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let aborted = false;
-
-  // Fetch recent history prior to appending new user message
-  const previousRows = await db
-    .select({ role: aiMessages.role, content: aiMessages.content, status: aiMessages.status })
+  // Conversational TUTOR or streaming WHITEBOARD via central AIGateway
+  const startedHistoryRows = await db
+    .select({
+      id: aiMessages.id,
+      role: aiMessages.role,
+      content: aiMessages.content,
+      status: aiMessages.status,
+    })
     .from(aiMessages)
     .where(eq(aiMessages.conversationId, convId))
     .orderBy(desc(aiMessages.createdAt))
-    .limit(12);
+    .limit(14);
 
-  const history: AIChatHistoryItem[] = previousRows
+  const history: AIChatHistoryItem[] = startedHistoryRows
     .reverse()
-    .filter((m) => m.status === 'COMPLETED' && m.content.trim().length > 0)
+    .filter((m) => m.id !== userMsg.id && m.status === 'COMPLETED' && m.content.trim().length > 0)
+    .slice(-12)
     .map((m) => ({
       role: m.role === 'assistant' ? 'assistant' : 'user',
       content: m.content,
     }));
-
-  params.onMeta({
-    conversationId: convId,
-    userMessageId: userMsg.id,
-    modelUsed: routed.model.modelKey,
-    creditsCharged: reservation.creditCost,
-    creditsRemaining: reservation.creditsAfterDebit,
-    intent,
-  });
-  params.onIntent?.({ intent });
 
   const activeSubject = params.subjectId
     ? ctx.subjects.find((s) => s.id === params.subjectId)?.name
@@ -705,9 +701,18 @@ export async function streamTutorChat(params: {
     );
   }
 
+  let fullReply = '';
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let aborted = false;
   let streamStatus: 'SUCCESS' | 'ERROR' | 'ABORTED' = 'SUCCESS';
   let errorCode = '';
   let errorMsg = '';
+  let lastModelKey = '';
+  let lastProviderKey = '';
+  let lastJobId: string | null = null;
+  let metaEmitted = false;
+  let gwResult: AIGatewayResult | null = null;
 
   // Whiteboard streaming state
   let ndjsonBuffer = '';
@@ -770,6 +775,32 @@ export async function streamTutorChat(params: {
   let savedWhiteboardMaterialId: string | undefined;
   let finalStructuredPayload: AIStructuredPayload | undefined;
 
+  const ensureMetaEmitted = (modelKey = lastModelKey, providerKey = lastProviderKey, jobId = lastJobId) => {
+    if (metaEmitted) return;
+    metaEmitted = true;
+    params.onMeta({
+      conversationId: convId,
+      userMessageId: userMsg.id,
+      modelUsed: modelKey || 'auto',
+      providerKey: providerKey || undefined,
+      jobId,
+      creditsCharged: 0,
+      creditsRemaining: 0,
+      intent,
+    });
+    params.onIntent?.({ intent });
+  };
+
+  const handleStatus = (update: AIGatewayStatusUpdate) => {
+    if (update.modelKey) lastModelKey = update.modelKey;
+    if (update.providerKey) lastProviderKey = update.providerKey;
+    if (update.jobId) lastJobId = update.jobId;
+    params.onStatus?.(update);
+    if (update.status === 'PROCESSING') {
+      ensureMetaEmitted(update.modelKey, update.providerKey, update.jobId);
+    }
+  };
+
   try {
     if (intent === 'WHITEBOARD') {
       const wbSystemInstruction = [
@@ -796,19 +827,26 @@ export async function streamTutorChat(params: {
         `Solicitud del estudiante para explicar en la pizarra:\n${effectivePrompt}`,
       ].join('\n\n');
 
-      const result = await routed.adapter.generateStream(
+      gwResult = await executeGatewayStream(
         {
-          modelKey: routed.model.modelKey,
+          meta: {
+            userId: params.userId,
+            initiatorUserId: params.userId,
+            scope: 'PERSONAL',
+            operationKey,
+            idempotencyKey: params.idempotencyKey,
+            signal: params.signal,
+            onStatus: handleStatus,
+          },
           systemInstruction: wbSystemInstruction,
           prompt: wbPrompt,
           history,
           documents: docs,
-          maxOutputTokens: Math.min(Math.max(routed.operation.maxOutputTokens, 3200), routed.model.maxOutputTokens),
-          thinkingEffort: routed.model.tier === 'ADVANCED' ? 'medium' : 'low',
-          supportsThinking: routed.model.supportsThinking,
-          signal: params.signal,
+          maxOutputTokens: 4096,
+          thinkingEffort: 'medium',
         },
         (delta) => {
+          ensureMetaEmitted();
           rawStreamText += delta;
           ndjsonBuffer += delta;
           const lines = ndjsonBuffer.split('\n');
@@ -819,23 +857,26 @@ export async function streamTutorChat(params: {
         }
       );
 
-      if (!rawStreamText && result.text) {
-        rawStreamText = result.text;
-        ndjsonBuffer = result.text;
+      if (!rawStreamText && gwResult.text) {
+        rawStreamText = gwResult.text;
+        ndjsonBuffer = gwResult.text;
       }
       if (ndjsonBuffer.trim()) {
         processNdjsonLine(ndjsonBuffer);
         ndjsonBuffer = '';
       }
 
-      inputTokens = result.inputTokens;
-      outputTokens = result.outputTokens;
+      inputTokens = gwResult.inputTokens;
+      outputTokens = gwResult.outputTokens;
+      lastModelKey = gwResult.modelKey;
+      lastProviderKey = gwResult.providerKey;
+      lastJobId = gwResult.jobId;
+
       if (params.signal.aborted) {
         aborted = true;
         streamStatus = 'ABORTED';
       }
 
-      // Fallback if model returned monolithic JSON or raw prose instead of NDJSON lines
       if (streamedBlocks.length === 0 && !wbMeta.needsRetake && rawStreamText.trim()) {
         try {
           const parsedMonolithic = parseJsonSafe<Record<string, unknown>>(rawStreamText);
@@ -892,7 +933,7 @@ export async function streamTutorChat(params: {
             title: finalLesson.title,
             payload: {
               lesson: finalLesson,
-              modelUsed: routed.model.modelKey,
+              modelUsed: gwResult.modelKey,
             },
           })
           .returning({ id: aiGeneratedMaterials.id });
@@ -909,19 +950,12 @@ export async function streamTutorChat(params: {
         params.onDelta(fullReply);
       }
 
-      finalStructuredPayload = finalLesson.needsRetake
-        ? {
-            kind: 'WHITEBOARD',
-            materialId: savedWhiteboardMaterialId,
-            lesson: finalLesson,
-            modelUsed: routed.model.modelKey,
-          }
-        : {
-            kind: 'WHITEBOARD',
-            materialId: savedWhiteboardMaterialId,
-            lesson: finalLesson,
-            modelUsed: routed.model.modelKey,
-          };
+      finalStructuredPayload = {
+        kind: 'WHITEBOARD',
+        materialId: savedWhiteboardMaterialId,
+        lesson: finalLesson,
+        modelUsed: gwResult.modelKey,
+      };
 
       params.onWhiteboardDone?.({
         lesson: finalLesson,
@@ -934,27 +968,37 @@ export async function streamTutorChat(params: {
           ? `${extraContextParts.join('\n\n')}\n\nConsulta del estudiante:\n${effectivePrompt}`
           : effectivePrompt;
 
-      const result = await routed.adapter.generateStream(
+      gwResult = await executeGatewayStream(
         {
-          modelKey: routed.model.modelKey,
+          meta: {
+            userId: params.userId,
+            initiatorUserId: params.userId,
+            scope: 'PERSONAL',
+            operationKey,
+            idempotencyKey: params.idempotencyKey,
+            signal: params.signal,
+            onStatus: handleStatus,
+          },
           systemInstruction: `${buildAcademicSystemHeader(ctx, activeSubject)}\nCuando escribas fórmulas matemáticas o científicas usa delimitadores $...$ inline o $$...$$ en bloque para renderizado KaTeX limpio.`,
           prompt: fullPrompt,
           history,
           documents: docs,
-          maxOutputTokens: Math.min(routed.operation.maxOutputTokens, routed.model.maxOutputTokens),
-          thinkingEffort: routed.model.tier === 'ADVANCED' ? 'medium' : 'low',
-          supportsThinking: routed.model.supportsThinking,
-          signal: params.signal,
+          maxOutputTokens: 4096,
+          thinkingEffort: 'low',
         },
         (delta) => {
+          ensureMetaEmitted();
           fullReply += delta;
           params.onDelta(delta);
         }
       );
 
-      if (!fullReply && result.text) fullReply = result.text;
-      inputTokens = result.inputTokens;
-      outputTokens = result.outputTokens;
+      if (!fullReply && gwResult.text) fullReply = gwResult.text;
+      inputTokens = gwResult.inputTokens;
+      outputTokens = gwResult.outputTokens;
+      lastModelKey = gwResult.modelKey;
+      lastProviderKey = gwResult.providerKey;
+      lastJobId = gwResult.jobId;
       if (params.signal.aborted) {
         aborted = true;
         streamStatus = 'ABORTED';
@@ -970,42 +1014,12 @@ export async function streamTutorChat(params: {
       errorCode = code;
       errorMsg = err instanceof Error ? err.message : 'Error al generar respuesta de IA.';
     }
-  } finally {
-    const hasContent = fullReply.trim().length > 0 || streamedBlocks.length > 0;
-    const shouldRefund = streamStatus === 'ERROR' || (streamStatus === 'ABORTED' && !hasContent);
-    await finalizeReservation(reservation, {
-      refund: shouldRefund,
-      reason:
-        streamStatus === 'ERROR'
-          ? `Reembolso por error (${errorCode})`
-          : 'Reembolso por cancelación antes de recibir respuesta',
-    });
-
-    await recordUsageAndEvaluateBudget({
-      userId: params.userId,
-      operationKey,
-      providerKey: routed.providerKey,
-      modelKey: routed.model.modelKey,
-      inputCostPer1mUsd: routed.model.inputCostPer1mUsd,
-      outputCostPer1mUsd: routed.model.outputCostPer1mUsd,
-      inputTokens,
-      outputTokens,
-      creditsCharged: shouldRefund ? 0 : reservation.creditCost,
-      latencyMs: Date.now() - startedAt,
-      status: streamStatus,
-      errorCode,
-    });
   }
 
-  const finalCreditsCharged =
-    streamStatus === 'ERROR' ||
-    (streamStatus === 'ABORTED' && !fullReply.trim() && streamedBlocks.length === 0)
-      ? 0
-      : reservation.creditCost;
-
+  const finalCreditsCharged = gwResult ? gwResult.creditsCharged : 0;
   const assistantMsg = await persistAssistantMessage({
     content: fullReply,
-    modelUsed: routed.model.modelKey,
+    modelUsed: gwResult?.modelKey || lastModelKey || 'unavailable',
     creditsCharged: finalCreditsCharged,
     inputTokens,
     outputTokens,
@@ -1025,8 +1039,13 @@ export async function streamTutorChat(params: {
     conversationId: convId,
     assistantMessageId: assistantMsg.id,
     intent,
-    modelUsed: routed.model.modelKey,
+    modelUsed: gwResult?.modelKey || lastModelKey,
+    providerKey: gwResult?.providerKey || lastProviderKey,
+    jobId: gwResult?.jobId || lastJobId,
+    attempts: gwResult?.attempts || 1,
+    fallbackUsed: gwResult?.fallbackUsed || false,
     creditsCharged: assistantMsg.creditsCharged,
+    creditsRemaining: gwResult?.creditsRemaining,
     inputTokens,
     outputTokens,
     aborted,
@@ -1069,14 +1088,6 @@ export async function generateSummary(params: {
     throw new Error('Pega texto o selecciona al menos un apunte o documento para resumir.');
   }
 
-  const entitlements = await getUserEntitlements(params.userId);
-  const routed = await resolveModelForOperation({
-    operationKey,
-    documents: docs,
-    allowedModelTiers: entitlements.features.allowedModelTiers,
-  });
-  const reservation = await reserveCreditsForOperation(params.userId, operationKey);
-  const startedAt = Date.now();
   const activeSubject = params.subjectId
     ? ctx.subjects.find((s) => s.id === params.subjectId)?.name
     : undefined;
@@ -1112,84 +1123,55 @@ export async function generateSummary(params: {
     .filter(Boolean)
     .join('\n\n');
 
-  let status: 'SUCCESS' | 'ERROR' = 'SUCCESS';
-  let errorCode = '';
-  let inputTokens = 0;
-  let outputTokens = 0;
-
-  try {
-    const res = await routed.adapter.generateText({
-      modelKey: routed.model.modelKey,
-      systemInstruction: `${buildAcademicSystemHeader(ctx, activeSubject)}\nDevuelve únicamente JSON válido y útil para estudiar.`,
-      prompt,
-      documents: docs,
-      maxOutputTokens: Math.min(routed.operation.maxOutputTokens, routed.model.maxOutputTokens),
-      thinkingEffort: 'low',
-      supportsThinking: routed.model.supportsThinking,
-      jsonMode: true,
-    });
-
-    inputTokens = res.inputTokens;
-    outputTokens = res.outputTokens;
-
-    const parsed = parseJsonSafe<{
-      title?: string;
-      summaryMarkdown?: string;
-      highlights?: string[];
-      items?: Array<{ label: string; detail: string }>;
-    }>(res.text);
-
-    const finalTitle = String(params.title || parsed.title || 'Resumen de estudio').slice(0, 140);
-    const payload = {
-      summaryMode: params.summaryMode,
-      summaryMarkdown: String(parsed.summaryMarkdown || res.text),
-      highlights: Array.isArray(parsed.highlights) ? parsed.highlights : [],
-      items: Array.isArray(parsed.items) ? parsed.items : [],
-      modelUsed: routed.model.modelKey,
-    };
-
-    const [created] = await db
-      .insert(aiGeneratedMaterials)
-      .values({
-        userId: params.userId,
-        subjectId: params.subjectId || null,
-        sourceDocumentId: docs[0]?.id || null,
-        materialType: 'SUMMARY',
-        title: finalTitle,
-        payload,
-      })
-      .returning();
-
-    return {
-      material: created,
-      creditsCharged: reservation.creditCost,
-      creditsRemaining: reservation.creditsAfterDebit,
-      modelUsed: routed.model.modelKey,
-    };
-  } catch (err) {
-    status = 'ERROR';
-    errorCode = (err as { code?: string })?.code || 'SUMMARY_ERROR';
-    throw err;
-  } finally {
-    await finalizeReservation(reservation, {
-      refund: status === 'ERROR',
-      reason: status === 'ERROR' ? `Error en resumen (${errorCode})` : undefined,
-    });
-    await recordUsageAndEvaluateBudget({
+  const gwRes = await executeGatewayText({
+    meta: {
       userId: params.userId,
+      initiatorUserId: params.userId,
+      scope: 'PERSONAL',
       operationKey,
-      providerKey: routed.providerKey,
-      modelKey: routed.model.modelKey,
-      inputCostPer1mUsd: routed.model.inputCostPer1mUsd,
-      outputCostPer1mUsd: routed.model.outputCostPer1mUsd,
-      inputTokens,
-      outputTokens,
-      creditsCharged: status === 'ERROR' ? 0 : reservation.creditCost,
-      latencyMs: Date.now() - startedAt,
-      status,
-      errorCode,
-    });
-  }
+    },
+    systemInstruction: `${buildAcademicSystemHeader(ctx, activeSubject)}\nDevuelve únicamente JSON válido y útil para estudiar.`,
+    prompt,
+    documents: docs,
+    maxOutputTokens: 4096,
+    thinkingEffort: 'low',
+    jsonMode: true,
+  });
+
+  const parsed = parseJsonSafe<{
+    title?: string;
+    summaryMarkdown?: string;
+    highlights?: string[];
+    items?: Array<{ label: string; detail: string }>;
+  }>(gwRes.text);
+
+  const finalTitle = String(params.title || parsed.title || 'Resumen de estudio').slice(0, 140);
+  const payload = {
+    summaryMode: params.summaryMode,
+    summaryMarkdown: String(parsed.summaryMarkdown || gwRes.text),
+    highlights: Array.isArray(parsed.highlights) ? parsed.highlights : [],
+    items: Array.isArray(parsed.items) ? parsed.items : [],
+    modelUsed: gwRes.modelKey,
+  };
+
+  const [created] = await db
+    .insert(aiGeneratedMaterials)
+    .values({
+      userId: params.userId,
+      subjectId: params.subjectId || null,
+      sourceDocumentId: docs[0]?.id || null,
+      materialType: 'SUMMARY',
+      title: finalTitle,
+      payload,
+    })
+    .returning();
+
+  return {
+    material: created,
+    creditsCharged: gwRes.creditsCharged,
+    creditsRemaining: gwRes.creditsRemaining,
+    modelUsed: gwRes.modelKey,
+  };
 }
 
 export async function generateFlashcards(params: {
@@ -1215,13 +1197,6 @@ export async function generateFlashcards(params: {
     throw new Error('Indica un tema o adjunta apuntes/documentos para generar flashcards.');
   }
 
-  const routed = await resolveModelForOperation({
-    operationKey: 'flashcards',
-    documents: docs,
-    allowedModelTiers: entitlements.features.allowedModelTiers,
-  });
-  const reservation = await reserveCreditsForOperation(params.userId, 'flashcards');
-  const startedAt = Date.now();
   const activeSubject = params.subjectId
     ? ctx.subjects.find((s) => s.id === params.subjectId)?.name
     : undefined;
@@ -1248,87 +1223,58 @@ export async function generateFlashcards(params: {
     .filter(Boolean)
     .join('\n\n');
 
-  let status: 'SUCCESS' | 'ERROR' = 'SUCCESS';
-  let errorCode = '';
-  let inputTokens = 0;
-  let outputTokens = 0;
-
-  try {
-    const res = await routed.adapter.generateText({
-      modelKey: routed.model.modelKey,
-      systemInstruction: `${buildAcademicSystemHeader(ctx, activeSubject)}\nDevuelve exclusivamente JSON válido.`,
-      prompt,
-      documents: docs,
-      maxOutputTokens: Math.min(routed.operation.maxOutputTokens, routed.model.maxOutputTokens),
-      thinkingEffort: 'low',
-      supportsThinking: routed.model.supportsThinking,
-      jsonMode: true,
-    });
-
-    inputTokens = res.inputTokens;
-    outputTokens = res.outputTokens;
-
-    const parsed = parseJsonSafe<{
-      title?: string;
-      cards?: Array<{ front: string; back: string; hint?: string; concept?: string }>;
-    }>(res.text);
-
-    const cards = Array.isArray(parsed.cards)
-      ? parsed.cards.filter((c) => c && c.front && c.back).slice(0, maxDeck)
-      : [];
-    if (cards.length === 0) {
-      throw new Error('No se pudieron estructurar flashcards válidas. Inténtalo de nuevo.');
-    }
-
-    const finalTitle = String(
-      params.title || parsed.title || `Mazo de ${activeSubject || 'Estudio'}`
-    ).slice(0, 140);
-
-    const [created] = await db
-      .insert(aiGeneratedMaterials)
-      .values({
-        userId: params.userId,
-        subjectId: params.subjectId || null,
-        sourceDocumentId: docs[0]?.id || null,
-        materialType: 'FLASHCARDS',
-        title: finalTitle,
-        payload: {
-          cards,
-          modelUsed: routed.model.modelKey,
-        },
-      })
-      .returning();
-
-    return {
-      material: created,
-      creditsCharged: reservation.creditCost,
-      creditsRemaining: reservation.creditsAfterDebit,
-      modelUsed: routed.model.modelKey,
-    };
-  } catch (err) {
-    status = 'ERROR';
-    errorCode = (err as { code?: string })?.code || 'FLASHCARDS_ERROR';
-    throw err;
-  } finally {
-    await finalizeReservation(reservation, {
-      refund: status === 'ERROR',
-      reason: status === 'ERROR' ? `Error generando flashcards (${errorCode})` : undefined,
-    });
-    await recordUsageAndEvaluateBudget({
+  const gwRes = await executeGatewayText({
+    meta: {
       userId: params.userId,
+      initiatorUserId: params.userId,
+      scope: 'PERSONAL',
       operationKey: 'flashcards',
-      providerKey: routed.providerKey,
-      modelKey: routed.model.modelKey,
-      inputCostPer1mUsd: routed.model.inputCostPer1mUsd,
-      outputCostPer1mUsd: routed.model.outputCostPer1mUsd,
-      inputTokens,
-      outputTokens,
-      creditsCharged: status === 'ERROR' ? 0 : reservation.creditCost,
-      latencyMs: Date.now() - startedAt,
-      status,
-      errorCode,
-    });
+    },
+    systemInstruction: `${buildAcademicSystemHeader(ctx, activeSubject)}\nDevuelve exclusivamente JSON válido.`,
+    prompt,
+    documents: docs,
+    maxOutputTokens: 3200,
+    thinkingEffort: 'low',
+    jsonMode: true,
+  });
+
+  const parsed = parseJsonSafe<{
+    title?: string;
+    cards?: Array<{ front: string; back: string; hint?: string; concept?: string }>;
+  }>(gwRes.text);
+
+  const cards = Array.isArray(parsed.cards)
+    ? parsed.cards.filter((c) => c && c.front && c.back).slice(0, maxDeck)
+    : [];
+  if (cards.length === 0) {
+    throw new Error('No se pudieron estructurar flashcards válidas. Inténtalo de nuevo.');
   }
+
+  const finalTitle = String(
+    params.title || parsed.title || `Mazo de ${activeSubject || 'Estudio'}`
+  ).slice(0, 140);
+
+  const [created] = await db
+    .insert(aiGeneratedMaterials)
+    .values({
+      userId: params.userId,
+      subjectId: params.subjectId || null,
+      sourceDocumentId: docs[0]?.id || null,
+      materialType: 'FLASHCARDS',
+      title: finalTitle,
+      payload: {
+        cards,
+        modelUsed: gwRes.modelKey,
+      },
+    })
+    .returning();
+
+  return {
+    material: created,
+    creditsCharged: gwRes.creditsCharged,
+    creditsRemaining: gwRes.creditsRemaining,
+    modelUsed: gwRes.modelKey,
+  };
 }
 
 export interface GeneratedQuestion {
@@ -1396,13 +1342,6 @@ export async function generateAssessment(params: {
     throw new Error('Indica un tema o selecciona apuntes/documentos para generar el test.');
   }
 
-  const routed = await resolveModelForOperation({
-    operationKey,
-    documents: docs,
-    allowedModelTiers: entitlements.features.allowedModelTiers,
-  });
-  const reservation = await reserveCreditsForOperation(params.userId, operationKey);
-  const startedAt = Date.now();
   const activeSubject = params.subjectId
     ? ctx.subjects.find((s) => s.id === params.subjectId)?.name
     : undefined;
@@ -1439,101 +1378,72 @@ export async function generateAssessment(params: {
     .filter(Boolean)
     .join('\n\n');
 
-  let status: 'SUCCESS' | 'ERROR' = 'SUCCESS';
-  let errorCode = '';
-  let inputTokens = 0;
-  let outputTokens = 0;
-
-  try {
-    const res = await routed.adapter.generateText({
-      modelKey: routed.model.modelKey,
-      systemInstruction: `${buildAcademicSystemHeader(ctx, activeSubject)}\nDevuelve exclusivamente JSON válido.`,
-      prompt,
-      documents: docs,
-      maxOutputTokens: Math.min(routed.operation.maxOutputTokens, routed.model.maxOutputTokens),
-      thinkingEffort: params.kind === 'DIAGNOSTIC' ? 'medium' : 'low',
-      supportsThinking: routed.model.supportsThinking,
-      jsonMode: true,
-    });
-
-    inputTokens = res.inputTokens;
-    outputTokens = res.outputTokens;
-
-    const parsed = parseJsonSafe<{
-      title?: string;
-      questions?: GeneratedQuestion[];
-    }>(res.text);
-
-    const questions = Array.isArray(parsed.questions)
-      ? parsed.questions
-          .filter((q) => q && q.prompt && q.correctAnswer)
-          .slice(0, count)
-          .map((q, idx) => ({
-            index: idx + 1,
-            type: q.type || 'MULTIPLE_CHOICE',
-            prompt: String(q.prompt),
-            options: Array.isArray(q.options) ? q.options.map(String) : [],
-            correctAnswer: String(q.correctAnswer),
-            explanation: String(q.explanation || ''),
-            concept: String(q.concept || 'General'),
-          }))
-      : [];
-
-    if (questions.length === 0) {
-      throw new Error('No se pudieron generar preguntas válidas.');
-    }
-
-    const finalTitle = String(
-      parsed.title ||
-        `${params.kind === 'DIAGNOSTIC' ? 'Diagnóstico' : 'Test'}: ${activeSubject || params.topic.slice(0, 60)}`
-    ).slice(0, 140);
-
-    const [created] = await db
-      .insert(aiAssessments)
-      .values({
-        userId: params.userId,
-        subjectId: params.subjectId || null,
-        sourceDocumentId: docs[0]?.id || null,
-        kind: params.kind,
-        title: finalTitle,
-        topic: params.topic.slice(0, 300),
-        difficulty,
-        practiceWithSolutions: Boolean(params.practiceWithSolutions),
-        questionsJson: questions as unknown as Array<Record<string, unknown>>,
-        status: 'IN_PROGRESS',
-      })
-      .returning();
-
-    return {
-      assessment: sanitizeAssessmentForClient(created),
-      creditsCharged: reservation.creditCost,
-      creditsRemaining: reservation.creditsAfterDebit,
-      modelUsed: routed.model.modelKey,
-    };
-  } catch (err) {
-    status = 'ERROR';
-    errorCode = (err as { code?: string })?.code || 'ASSESSMENT_ERROR';
-    throw err;
-  } finally {
-    await finalizeReservation(reservation, {
-      refund: status === 'ERROR',
-      reason: status === 'ERROR' ? `Error generando evaluación (${errorCode})` : undefined,
-    });
-    await recordUsageAndEvaluateBudget({
+  const gwRes = await executeGatewayText({
+    meta: {
       userId: params.userId,
+      initiatorUserId: params.userId,
+      scope: 'PERSONAL',
       operationKey,
-      providerKey: routed.providerKey,
-      modelKey: routed.model.modelKey,
-      inputCostPer1mUsd: routed.model.inputCostPer1mUsd,
-      outputCostPer1mUsd: routed.model.outputCostPer1mUsd,
-      inputTokens,
-      outputTokens,
-      creditsCharged: status === 'ERROR' ? 0 : reservation.creditCost,
-      latencyMs: Date.now() - startedAt,
-      status,
-      errorCode,
-    });
+    },
+    systemInstruction: `${buildAcademicSystemHeader(ctx, activeSubject)}\nDevuelve exclusivamente JSON válido.`,
+    prompt,
+    documents: docs,
+    maxOutputTokens: 4096,
+    thinkingEffort: params.kind === 'DIAGNOSTIC' ? 'medium' : 'low',
+    jsonMode: true,
+  });
+
+  const parsed = parseJsonSafe<{
+    title?: string;
+    questions?: GeneratedQuestion[];
+  }>(gwRes.text);
+
+  const questions = Array.isArray(parsed.questions)
+    ? parsed.questions
+        .filter((q) => q && q.prompt && q.correctAnswer)
+        .slice(0, count)
+        .map((q, idx) => ({
+          index: idx + 1,
+          type: q.type || 'MULTIPLE_CHOICE',
+          prompt: String(q.prompt),
+          options: Array.isArray(q.options) ? q.options.map(String) : [],
+          correctAnswer: String(q.correctAnswer),
+          explanation: String(q.explanation || ''),
+          concept: String(q.concept || 'General'),
+        }))
+    : [];
+
+  if (questions.length === 0) {
+    throw new Error('No se pudieron generar preguntas válidas.');
   }
+
+  const finalTitle = String(
+    parsed.title ||
+      `${params.kind === 'DIAGNOSTIC' ? 'Diagnóstico' : 'Test'}: ${activeSubject || params.topic.slice(0, 60)}`
+  ).slice(0, 140);
+
+  const [created] = await db
+    .insert(aiAssessments)
+    .values({
+      userId: params.userId,
+      subjectId: params.subjectId || null,
+      sourceDocumentId: docs[0]?.id || null,
+      kind: params.kind,
+      title: finalTitle,
+      topic: params.topic.slice(0, 300),
+      difficulty,
+      practiceWithSolutions: Boolean(params.practiceWithSolutions),
+      questionsJson: questions as unknown as Array<Record<string, unknown>>,
+      status: 'IN_PROGRESS',
+    })
+    .returning();
+
+  return {
+    assessment: sanitizeAssessmentForClient(created),
+    creditsCharged: gwRes.creditsCharged,
+    creditsRemaining: gwRes.creditsRemaining,
+    modelUsed: gwRes.modelKey,
+  };
 }
 
 export async function submitAndGradeAssessment(params: {
@@ -1601,40 +1511,29 @@ export async function submitAndGradeAssessment(params: {
 
   let aiSummaryRecommendations = '';
 
-  // Grade open responses with fast AI evaluation (no extra credit charge)
+  // Grade open responses with central AIGateway (no extra credit charge)
   if (openQuestionsToGrade.length > 0) {
     try {
-      const routed = await resolveModelForOperation({ operationKey: 'test' });
-      const startedAt = Date.now();
       const gradePrompt = [
         'Evalúa de forma justa y pedagógica las respuestas abiertas del estudiante frente a la respuesta esperada.',
         JSON.stringify(openQuestionsToGrade),
         'Devuelve JSON válido: { "results": [{ "index": 1, "score": 0.0_to_1.0, "isCorrect": boolean, "feedback": "string breve y constructivo" }], "recommendations": "string con consejos concretos" }',
       ].join('\n\n');
 
-      const res = await routed.adapter.generateText({
-        modelKey: routed.model.modelKey,
+      const res = await executeGatewayText({
+        meta: {
+          userId: params.userId,
+          initiatorUserId: params.userId,
+          scope: 'PERSONAL',
+          operationKey: assessment.kind === 'DIAGNOSTIC' ? 'diagnostic' : 'test',
+          skipCreditCharge: true,
+        },
         systemInstruction:
           'Eres un profesor corrector riguroso pero cercano de MyStudent. Evalúa con precisión y devuelve JSON.',
         prompt: gradePrompt,
         maxOutputTokens: 2048,
         thinkingEffort: 'low',
-        supportsThinking: routed.model.supportsThinking,
         jsonMode: true,
-      });
-
-      await recordUsageAndEvaluateBudget({
-        userId: params.userId,
-        operationKey: assessment.kind === 'DIAGNOSTIC' ? 'diagnostic' : 'test',
-        providerKey: routed.providerKey,
-        modelKey: routed.model.modelKey,
-        inputCostPer1mUsd: routed.model.inputCostPer1mUsd,
-        outputCostPer1mUsd: routed.model.outputCostPer1mUsd,
-        inputTokens: res.inputTokens,
-        outputTokens: res.outputTokens,
-        creditsCharged: 0,
-        latencyMs: Date.now() - startedAt,
-        status: 'SUCCESS',
       });
 
       const parsed = parseJsonSafe<{
@@ -1731,20 +1630,12 @@ export async function helpWithHomework(params: {
     throw new Error('Describe el ejercicio o adjunta una foto/documento de tus deberes.');
   }
 
-  const [entitlements, ctx, docs, notesText] = await Promise.all([
-    getUserEntitlements(params.userId),
+  const [ctx, docs, notesText] = await Promise.all([
     getSafeAcademicContext(params.userId, params.subjectId),
     resolveOwnedDocuments(params.userId, params.documentIds || []),
     resolveSelectedNotesText(params.userId, params.noteIds),
   ]);
 
-  const routed = await resolveModelForOperation({
-    operationKey: 'homework',
-    documents: docs,
-    allowedModelTiers: entitlements.features.allowedModelTiers,
-  });
-  const reservation = await reserveCreditsForOperation(params.userId, 'homework');
-  const startedAt = Date.now();
   const activeSubject = params.subjectId
     ? ctx.subjects.find((s) => s.id === params.subjectId)?.name
     : undefined;
@@ -1779,99 +1670,70 @@ export async function helpWithHomework(params: {
     .filter(Boolean)
     .join('\n\n');
 
-  let status: 'SUCCESS' | 'ERROR' = 'SUCCESS';
-  let errorCode = '';
-  let inputTokens = 0;
-  let outputTokens = 0;
-
-  try {
-    const res = await routed.adapter.generateText({
-      modelKey: routed.model.modelKey,
-      systemInstruction: `${buildAcademicSystemHeader(ctx, activeSubject)}\nAdapta el rigor a la asignatura (matemáticas/física/química con notación KaTeX/LaTeX clara paso a paso, idiomas con gramática y ejemplos, humanidades con estructura argumentada).`,
-      prompt: fullPrompt,
-      documents: docs,
-      maxOutputTokens: Math.min(routed.operation.maxOutputTokens, routed.model.maxOutputTokens),
-      thinkingEffort: 'medium',
-      supportsThinking: routed.model.supportsThinking,
-      jsonMode: true,
-    });
-
-    inputTokens = res.inputTokens;
-    outputTokens = res.outputTokens;
-
-    const parsed = parseJsonSafe<{
-      title?: string;
-      needsRetake?: boolean;
-      retakeReason?: string;
-      stepsMarkdown?: string;
-      keyTakeaway?: string;
-      whiteboardBlocks?: unknown[];
-    }>(res.text);
-
-    const normalizedLesson = validateAndNormalizeWhiteboardLesson(
-      {
-        title: parsed.title || `Pizarra: ${activeSubject || 'Ejercicio'}`,
-        subjectHint: activeSubject || 'General',
-        discipline: 'GENERAL',
-        summary: parsed.keyTakeaway || 'Resolución paso a paso',
-        needsRetake: Boolean(parsed.needsRetake),
-        retakeReason: parsed.retakeReason,
-        blocks: Array.isArray(parsed.whiteboardBlocks) ? parsed.whiteboardBlocks : [],
-      },
-      String(parsed.title || `Ayuda: ${activeSubject || 'Deberes'}`),
-      activeSubject || 'General'
-    );
-
-    const [created] = await db
-      .insert(aiGeneratedMaterials)
-      .values({
-        userId: params.userId,
-        subjectId: params.subjectId || null,
-        sourceDocumentId: docs[0]?.id || null,
-        materialType: 'HOMEWORK',
-        title: String(parsed.title || `Ayuda: ${activeSubject || 'Deberes'}`).slice(0, 140),
-        payload: {
-          helpMode: params.helpMode || 'STEP_BY_STEP',
-          needsRetake: Boolean(parsed.needsRetake),
-          retakeReason: parsed.retakeReason ? String(parsed.retakeReason) : '',
-          stepsMarkdown: String(parsed.stepsMarkdown || parsed.retakeReason || res.text),
-          keyTakeaway: String(parsed.keyTakeaway || ''),
-          whiteboardLesson: normalizedLesson.blocks.length > 0 ? normalizedLesson : null,
-          modelUsed: routed.model.modelKey,
-        },
-      })
-      .returning();
-
-    return {
-      material: created,
-      creditsCharged: reservation.creditCost,
-      creditsRemaining: reservation.creditsAfterDebit,
-      modelUsed: routed.model.modelKey,
-    };
-  } catch (err) {
-    status = 'ERROR';
-    errorCode = (err as { code?: string })?.code || 'HOMEWORK_ERROR';
-    throw err;
-  } finally {
-    await finalizeReservation(reservation, {
-      refund: status === 'ERROR',
-      reason: status === 'ERROR' ? `Error en ayuda con deberes (${errorCode})` : undefined,
-    });
-    await recordUsageAndEvaluateBudget({
+  const gwRes = await executeGatewayText({
+    meta: {
       userId: params.userId,
+      initiatorUserId: params.userId,
+      scope: 'PERSONAL',
       operationKey: 'homework',
-      providerKey: routed.providerKey,
-      modelKey: routed.model.modelKey,
-      inputCostPer1mUsd: routed.model.inputCostPer1mUsd,
-      outputCostPer1mUsd: routed.model.outputCostPer1mUsd,
-      inputTokens,
-      outputTokens,
-      creditsCharged: status === 'ERROR' ? 0 : reservation.creditCost,
-      latencyMs: Date.now() - startedAt,
-      status,
-      errorCode,
-    });
-  }
+    },
+    systemInstruction: `${buildAcademicSystemHeader(ctx, activeSubject)}\nAdapta el rigor a la asignatura (matemáticas/física/química con notación KaTeX/LaTeX clara paso a paso, idiomas con gramática y ejemplos, humanidades con estructura argumentada).`,
+    prompt: fullPrompt,
+    documents: docs,
+    maxOutputTokens: 3500,
+    thinkingEffort: 'medium',
+    jsonMode: true,
+  });
+
+  const parsed = parseJsonSafe<{
+    title?: string;
+    needsRetake?: boolean;
+    retakeReason?: string;
+    stepsMarkdown?: string;
+    keyTakeaway?: string;
+    whiteboardBlocks?: unknown[];
+  }>(gwRes.text);
+
+  const normalizedLesson = validateAndNormalizeWhiteboardLesson(
+    {
+      title: parsed.title || `Pizarra: ${activeSubject || 'Ejercicio'}`,
+      subjectHint: activeSubject || 'General',
+      discipline: 'GENERAL',
+      summary: parsed.keyTakeaway || 'Resolución paso a paso',
+      needsRetake: Boolean(parsed.needsRetake),
+      retakeReason: parsed.retakeReason,
+      blocks: Array.isArray(parsed.whiteboardBlocks) ? parsed.whiteboardBlocks : [],
+    },
+    String(parsed.title || `Ayuda: ${activeSubject || 'Deberes'}`),
+    activeSubject || 'General'
+  );
+
+  const [created] = await db
+    .insert(aiGeneratedMaterials)
+    .values({
+      userId: params.userId,
+      subjectId: params.subjectId || null,
+      sourceDocumentId: docs[0]?.id || null,
+      materialType: 'HOMEWORK',
+      title: String(parsed.title || `Ayuda: ${activeSubject || 'Deberes'}`).slice(0, 140),
+      payload: {
+        helpMode: params.helpMode || 'STEP_BY_STEP',
+        needsRetake: Boolean(parsed.needsRetake),
+        retakeReason: parsed.retakeReason ? String(parsed.retakeReason) : '',
+        stepsMarkdown: String(parsed.stepsMarkdown || parsed.retakeReason || gwRes.text),
+        keyTakeaway: String(parsed.keyTakeaway || ''),
+        whiteboardLesson: normalizedLesson.blocks.length > 0 ? normalizedLesson : null,
+        modelUsed: gwRes.modelKey,
+      },
+    })
+    .returning();
+
+  return {
+    material: created,
+    creditsCharged: gwRes.creditsCharged,
+    creditsRemaining: gwRes.creditsRemaining,
+    modelUsed: gwRes.modelKey,
+  };
 }
 
 export interface StudyPlanSessionItem {
@@ -1896,17 +1758,10 @@ export async function generateStudyPlan(params: {
   goal?: string;
 }) {
   const hours = Math.min(8, Math.max(0.5, Number(params.hoursPerDay || 2)));
-  const [entitlements, ctx, autoSubjectContext] = await Promise.all([
-    getUserEntitlements(params.userId),
+  const [ctx, autoSubjectContext] = await Promise.all([
     getSafeAcademicContext(params.userId, params.subjectId),
     getOwnedSubjectNotesContext(params.userId, params.subjectId, params.goal),
   ]);
-  const routed = await resolveModelForOperation({
-    operationKey: 'study_plan',
-    allowedModelTiers: entitlements.features.allowedModelTiers,
-  });
-  const reservation = await reserveCreditsForOperation(params.userId, 'study_plan');
-  const startedAt = Date.now();
   const activeSubject = params.subjectId
     ? ctx.subjects.find((s) => s.id === params.subjectId)?.name
     : undefined;
@@ -1944,94 +1799,65 @@ export async function generateStudyPlan(params: {
     .filter(Boolean)
     .join('\n\n');
 
-  let status: 'SUCCESS' | 'ERROR' = 'SUCCESS';
-  let errorCode = '';
-  let inputTokens = 0;
-  let outputTokens = 0;
-
-  try {
-    const res = await routed.adapter.generateText({
-      modelKey: routed.model.modelKey,
-      systemInstruction: `${buildAcademicSystemHeader(ctx, activeSubject)}\nPrioriza exámenes cercanos y tareas de alta prioridad, evitando solapamientos con el horario de clases.`,
-      prompt,
-      maxOutputTokens: Math.min(routed.operation.maxOutputTokens, routed.model.maxOutputTokens),
-      thinkingEffort: 'medium',
-      supportsThinking: routed.model.supportsThinking,
-      jsonMode: true,
-    });
-
-    inputTokens = res.inputTokens;
-    outputTokens = res.outputTokens;
-
-    const parsed = parseJsonSafe<{
-      title?: string;
-      summary?: string;
-      sessions?: Array<Omit<StudyPlanSessionItem, 'completed'>>;
-    }>(res.text);
-
-    const sessions: StudyPlanSessionItem[] = Array.isArray(parsed.sessions)
-      ? parsed.sessions.slice(0, 21).map((s, idx) => ({
-          id: String(s.id || `s-${idx + 1}`),
-          date: /^\d{4}-\d{2}-\d{2}$/.test(String(s.date || '')) ? String(s.date) : todayIso,
-          startTime: /^\d{2}:\d{2}$/.test(String(s.startTime || '')) ? String(s.startTime) : '17:00',
-          durationMinutes: Math.min(180, Math.max(15, Number(s.durationMinutes || 45))),
-          subjectName: String(s.subjectName || activeSubject || 'Estudio general'),
-          topic: String(s.topic || 'Repaso del temario'),
-          technique: String(s.technique || 'Sesión enfocada'),
-          completed: false,
-          syncedEventId: null,
-        }))
-      : [];
-
-    if (sessions.length === 0) {
-      throw new Error('No se pudieron generar sesiones válidas para el plan.');
-    }
-
-    const [created] = await db
-      .insert(aiStudyPlans)
-      .values({
-        userId: params.userId,
-        subjectId: params.subjectId || null,
-        title: String(parsed.title || 'Plan de estudio personalizado').slice(0, 140),
-        goal: String(parsed.summary || params.goal || ''),
-        horizon: params.horizon,
-        examDate: params.examDate || null,
-        hoursPerDay: hours,
-        sessionsJson: sessions as unknown as Array<Record<string, unknown>>,
-        progressPercent: 0,
-      })
-      .returning();
-
-    return {
-      plan: created,
-      creditsCharged: reservation.creditCost,
-      creditsRemaining: reservation.creditsAfterDebit,
-      modelUsed: routed.model.modelKey,
-    };
-  } catch (err) {
-    status = 'ERROR';
-    errorCode = (err as { code?: string })?.code || 'STUDY_PLAN_ERROR';
-    throw err;
-  } finally {
-    await finalizeReservation(reservation, {
-      refund: status === 'ERROR',
-      reason: status === 'ERROR' ? `Error generando plan (${errorCode})` : undefined,
-    });
-    await recordUsageAndEvaluateBudget({
+  const gwRes = await executeGatewayText({
+    meta: {
       userId: params.userId,
+      initiatorUserId: params.userId,
+      scope: 'PERSONAL',
       operationKey: 'study_plan',
-      providerKey: routed.providerKey,
-      modelKey: routed.model.modelKey,
-      inputCostPer1mUsd: routed.model.inputCostPer1mUsd,
-      outputCostPer1mUsd: routed.model.outputCostPer1mUsd,
-      inputTokens,
-      outputTokens,
-      creditsCharged: status === 'ERROR' ? 0 : reservation.creditCost,
-      latencyMs: Date.now() - startedAt,
-      status,
-      errorCode,
-    });
+    },
+    systemInstruction: `${buildAcademicSystemHeader(ctx, activeSubject)}\nPrioriza exámenes cercanos y tareas de alta prioridad, evitando solapamientos con el horario de clases.`,
+    prompt,
+    maxOutputTokens: 3500,
+    thinkingEffort: 'medium',
+    jsonMode: true,
+  });
+
+  const parsed = parseJsonSafe<{
+    title?: string;
+    summary?: string;
+    sessions?: Array<Omit<StudyPlanSessionItem, 'completed'>>;
+  }>(gwRes.text);
+
+  const sessions: StudyPlanSessionItem[] = Array.isArray(parsed.sessions)
+    ? parsed.sessions.slice(0, 21).map((s, idx) => ({
+        id: String(s.id || `s-${idx + 1}`),
+        date: /^\d{4}-\d{2}-\d{2}$/.test(String(s.date || '')) ? String(s.date) : todayIso,
+        startTime: /^\d{2}:\d{2}$/.test(String(s.startTime || '')) ? String(s.startTime) : '17:00',
+        durationMinutes: Math.min(180, Math.max(15, Number(s.durationMinutes || 45))),
+        subjectName: String(s.subjectName || activeSubject || 'Estudio general'),
+        topic: String(s.topic || 'Repaso del temario'),
+        technique: String(s.technique || 'Sesión enfocada'),
+        completed: false,
+        syncedEventId: null,
+      }))
+    : [];
+
+  if (sessions.length === 0) {
+    throw new Error('No se pudieron generar sesiones válidas para el plan.');
   }
+
+  const [created] = await db
+    .insert(aiStudyPlans)
+    .values({
+      userId: params.userId,
+      subjectId: params.subjectId || null,
+      title: String(parsed.title || 'Plan de estudio personalizado').slice(0, 140),
+      goal: String(parsed.summary || params.goal || ''),
+      horizon: params.horizon,
+      examDate: params.examDate || null,
+      hoursPerDay: hours,
+      sessionsJson: sessions as unknown as Array<Record<string, unknown>>,
+      progressPercent: 0,
+    })
+    .returning();
+
+  return {
+    plan: created,
+    creditsCharged: gwRes.creditsCharged,
+    creditsRemaining: gwRes.creditsRemaining,
+    modelUsed: gwRes.modelKey,
+  };
 }
 
 // ==================== INTERACTIVE WHITEBOARD ("AIPizarra") & PHOTO ANALYSIS ====================
@@ -2244,21 +2070,13 @@ export async function generateWhiteboardLesson(params: {
     throw new Error('Describe el tema, problema o adjunta un archivo/foto para explicar en la Pizarra IA.');
   }
 
-  const [entitlements, ctx, docs, notesText, autoSubjectContext] = await Promise.all([
-    getUserEntitlements(params.userId),
+  const [ctx, docs, notesText, autoSubjectContext] = await Promise.all([
     getSafeAcademicContext(params.userId, params.subjectId),
     resolveOwnedDocuments(params.userId, params.documentIds || []),
     resolveSelectedNotesText(params.userId, params.noteIds),
     getOwnedSubjectNotesContext(params.userId, params.subjectId, promptText),
   ]);
 
-  const routed = await resolveModelForOperation({
-    operationKey: 'explain',
-    documents: docs,
-    allowedModelTiers: entitlements.features.allowedModelTiers,
-  });
-  const reservation = await reserveCreditsForOperation(params.userId, 'explain');
-  const startedAt = Date.now();
   const activeSubject = params.subjectId
     ? ctx.subjects.find((s) => s.id === params.subjectId)?.name
     : undefined;
@@ -2298,88 +2116,59 @@ export async function generateWhiteboardLesson(params: {
     .filter(Boolean)
     .join('\n\n');
 
-  let status: 'SUCCESS' | 'ERROR' = 'SUCCESS';
-  let errorCode = '';
-  let inputTokens = 0;
-  let outputTokens = 0;
-
-  try {
-    const res = await routed.adapter.generateText({
-      modelKey: routed.model.modelKey,
-      systemInstruction: `${buildAcademicSystemHeader(ctx, activeSubject)}\nDevuelve únicamente JSON válido estructurado para renderizar en AIPizarra con KaTeX.`,
-      prompt: fullPrompt,
-      documents: docs,
-      maxOutputTokens: Math.min(Math.max(routed.operation.maxOutputTokens, 3000), routed.model.maxOutputTokens),
-      thinkingEffort: 'medium',
-      supportsThinking: routed.model.supportsThinking,
-      jsonMode: true,
-    });
-
-    inputTokens = res.inputTokens;
-    outputTokens = res.outputTokens;
-
-    const parsed = parseJsonSafe<Record<string, unknown>>(res.text);
-    const lesson = validateAndNormalizeWhiteboardLesson(
-      parsed,
-      params.title || (promptText ? promptText.slice(0, 80) : 'Pizarra IA'),
-      activeSubject || 'General'
-    );
-
-    if (!lesson.needsRetake && lesson.blocks.length === 0) {
-      lesson.blocks.push({
-        id: 'wb-fallback-1',
-        type: 'text',
-        title: 'Explicación',
-        content: lesson.summary || res.text.slice(0, 2000),
-      });
-    }
-
-    const [created] = await db
-      .insert(aiGeneratedMaterials)
-      .values({
-        userId: params.userId,
-        subjectId: params.subjectId || null,
-        sourceDocumentId: docs[0]?.id || null,
-        materialType: 'WHITEBOARD',
-        title: lesson.title,
-        payload: {
-          lesson,
-          modelUsed: routed.model.modelKey,
-        },
-      })
-      .returning();
-
-    return {
-      material: created,
-      lesson,
-      creditsCharged: reservation.creditCost,
-      creditsRemaining: reservation.creditsAfterDebit,
-      modelUsed: routed.model.modelKey,
-    };
-  } catch (err) {
-    status = 'ERROR';
-    errorCode = (err as { code?: string })?.code || 'WHITEBOARD_ERROR';
-    throw err;
-  } finally {
-    await finalizeReservation(reservation, {
-      refund: status === 'ERROR',
-      reason: status === 'ERROR' ? `Error generando pizarra (${errorCode})` : undefined,
-    });
-    await recordUsageAndEvaluateBudget({
+  const gwRes = await executeGatewayText({
+    meta: {
       userId: params.userId,
+      initiatorUserId: params.userId,
+      scope: 'PERSONAL',
       operationKey: 'explain',
-      providerKey: routed.providerKey,
-      modelKey: routed.model.modelKey,
-      inputCostPer1mUsd: routed.model.inputCostPer1mUsd,
-      outputCostPer1mUsd: routed.model.outputCostPer1mUsd,
-      inputTokens,
-      outputTokens,
-      creditsCharged: status === 'ERROR' ? 0 : reservation.creditCost,
-      latencyMs: Date.now() - startedAt,
-      status,
-      errorCode,
+    },
+    systemInstruction: `${buildAcademicSystemHeader(ctx, activeSubject)}\nDevuelve únicamente JSON válido estructurado para renderizar en AIPizarra con KaTeX.`,
+    prompt: fullPrompt,
+    documents: docs,
+    maxOutputTokens: 4096,
+    thinkingEffort: 'medium',
+    jsonMode: true,
+  });
+
+  const parsed = parseJsonSafe<Record<string, unknown>>(gwRes.text);
+  const lesson = validateAndNormalizeWhiteboardLesson(
+    parsed,
+    params.title || (promptText ? promptText.slice(0, 80) : 'Pizarra IA'),
+    activeSubject || 'General'
+  );
+
+  if (!lesson.needsRetake && lesson.blocks.length === 0) {
+    lesson.blocks.push({
+      id: 'wb-fallback-1',
+      type: 'text',
+      title: 'Explicación',
+      content: lesson.summary || gwRes.text.slice(0, 2000),
     });
   }
+
+  const [created] = await db
+    .insert(aiGeneratedMaterials)
+    .values({
+      userId: params.userId,
+      subjectId: params.subjectId || null,
+      sourceDocumentId: docs[0]?.id || null,
+      materialType: 'WHITEBOARD',
+      title: lesson.title,
+      payload: {
+        lesson,
+        modelUsed: gwRes.modelKey,
+      },
+    })
+    .returning();
+
+  return {
+    material: created,
+    lesson,
+    creditsCharged: gwRes.creditsCharged,
+    creditsRemaining: gwRes.creditsRemaining,
+    modelUsed: gwRes.modelKey,
+  };
 }
 
 export async function analyzeDailyLogPhoto(params: {
@@ -2394,30 +2183,21 @@ export async function analyzeDailyLogPhoto(params: {
     throw new Error('Adjunta al menos una foto/documento o escribe un borrador para analizar.');
   }
 
-  const [entitlements, ctx] = await Promise.all([
-    getUserEntitlements(params.userId),
-    getSafeAcademicContext(params.userId, params.subjectId),
-  ]);
-
-  const routed = await resolveModelForOperation({
-    operationKey: 'explain',
-    documents: docs,
-    allowedModelTiers: entitlements.features.allowedModelTiers,
-  });
-  const reservation = await reserveCreditsForOperation(params.userId, 'explain');
-  const startedAt = Date.now();
+  const ctx = await getSafeAcademicContext(params.userId, params.subjectId);
   const activeSubject = params.subjectId
     ? ctx.subjects.find((s) => s.id === params.subjectId)?.name
     : undefined;
 
   const prompt = [
     'Analiza las fotos o documentos de clase del estudiante (apuntes, pizarra, ficha, ejercicios) y su borrador.',
-    'Si alguna foto está demasiado borrosa o ilegible para transcribirla con seguridad, indica needsRetake=true y retakeReason sin inventar contenido.',
+    'REGLA ANTI-INVENTO: si alguna palabra, número o fórmula está borrosa o parcialmente tapada, escribe [ILEGIBLE] en ese punto exacto y enuméralo en "uncertainParts".',
+    'Si la fotografía completa está demasiado borrosa o ilegible para transcribirla con seguridad, indica needsRetake=true y retakeReason sin inventar contenido.',
     draftText ? `Borrador del estudiante:\n${draftText}` : '',
     'Devuelve exclusivamente JSON válido con este formato:',
     JSON.stringify({
       needsRetake: false,
       retakeReason: '',
+      uncertainParts: ['Ejemplo: fórmula inferior derecha borrosa'],
       suggestedTitle: 'Título conciso del tema visto hoy en clase',
       extractedExplanation: 'Resumen estructurado y editable de lo trabajado hoy en clase, conservando definiciones, ejemplos y fórmulas clave ($...$).',
       suggestedTopics: ['Tema 1', 'Concepto 2', 'Fórmula 3'],
@@ -2426,68 +2206,43 @@ export async function analyzeDailyLogPhoto(params: {
     .filter(Boolean)
     .join('\n\n');
 
-  let status: 'SUCCESS' | 'ERROR' = 'SUCCESS';
-  let errorCode = '';
-  let inputTokens = 0;
-  let outputTokens = 0;
-
-  try {
-    const res = await routed.adapter.generateText({
-      modelKey: routed.model.modelKey,
-      systemInstruction: `${buildAcademicSystemHeader(ctx, activeSubject)}\nTranscribe y organiza apuntes reales de clase de forma fiel, clara y editable en español.`,
-      prompt,
-      documents: docs,
-      maxOutputTokens: Math.min(routed.operation.maxOutputTokens, routed.model.maxOutputTokens),
-      thinkingEffort: 'low',
-      supportsThinking: routed.model.supportsThinking,
-      jsonMode: true,
-    });
-
-    inputTokens = res.inputTokens;
-    outputTokens = res.outputTokens;
-
-    const parsed = parseJsonSafe<{
-      needsRetake?: boolean;
-      retakeReason?: string;
-      suggestedTitle?: string;
-      extractedExplanation?: string;
-      suggestedTopics?: string[];
-    }>(res.text);
-
-    return {
-      needsRetake: Boolean(parsed.needsRetake),
-      retakeReason: String(parsed.retakeReason || ''),
-      suggestedTitle: String(parsed.suggestedTitle || '').slice(0, 120),
-      extractedExplanation: String(parsed.extractedExplanation || '').trim(),
-      suggestedTopics: Array.isArray(parsed.suggestedTopics)
-        ? parsed.suggestedTopics.map((t) => String(t).trim()).filter(Boolean).slice(0, 8)
-        : [],
-      creditsCharged: reservation.creditCost,
-      creditsRemaining: reservation.creditsAfterDebit,
-      modelUsed: routed.model.modelKey,
-    };
-  } catch (err) {
-    status = 'ERROR';
-    errorCode = (err as { code?: string })?.code || 'DAILY_LOG_OCR_ERROR';
-    throw err;
-  } finally {
-    await finalizeReservation(reservation, {
-      refund: status === 'ERROR',
-      reason: status === 'ERROR' ? `Error analizando apuntes (${errorCode})` : undefined,
-    });
-    await recordUsageAndEvaluateBudget({
+  const gwRes = await executeGatewayText({
+    meta: {
       userId: params.userId,
+      initiatorUserId: params.userId,
+      scope: 'DAILY_LOG',
       operationKey: 'explain',
-      providerKey: routed.providerKey,
-      modelKey: routed.model.modelKey,
-      inputCostPer1mUsd: routed.model.inputCostPer1mUsd,
-      outputCostPer1mUsd: routed.model.outputCostPer1mUsd,
-      inputTokens,
-      outputTokens,
-      creditsCharged: status === 'ERROR' ? 0 : reservation.creditCost,
-      latencyMs: Date.now() - startedAt,
-      status,
-      errorCode,
-    });
-  }
+    },
+    systemInstruction: `${buildAcademicSystemHeader(ctx, activeSubject)}\nTranscribe y organiza apuntes reales de clase de forma fiel, clara y editable en español.`,
+    prompt,
+    documents: docs,
+    maxOutputTokens: 3200,
+    thinkingEffort: 'low',
+    jsonMode: true,
+  });
+
+  const parsed = parseJsonSafe<{
+    needsRetake?: boolean;
+    retakeReason?: string;
+    uncertainParts?: string[];
+    suggestedTitle?: string;
+    extractedExplanation?: string;
+    suggestedTopics?: string[];
+  }>(gwRes.text);
+
+  return {
+    needsRetake: Boolean(parsed.needsRetake),
+    retakeReason: String(parsed.retakeReason || ''),
+    uncertainParts: Array.isArray(parsed.uncertainParts)
+      ? parsed.uncertainParts.map((u) => String(u).trim()).filter(Boolean).slice(0, 10)
+      : [],
+    suggestedTitle: String(parsed.suggestedTitle || '').slice(0, 120),
+    extractedExplanation: String(parsed.extractedExplanation || '').trim(),
+    suggestedTopics: Array.isArray(parsed.suggestedTopics)
+      ? parsed.suggestedTopics.map((t) => String(t).trim()).filter(Boolean).slice(0, 8)
+      : [],
+    creditsCharged: gwRes.creditsCharged,
+    creditsRemaining: gwRes.creditsRemaining,
+    modelUsed: gwRes.modelKey,
+  };
 }

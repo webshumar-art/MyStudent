@@ -119,12 +119,14 @@ interface AIWorkspaceViewProps {
   initialTool?: AIToolTab;
   initialPrompt?: string;
   initialSubjectId?: string | null;
+  initialNoteId?: string | null;
 }
 
 export function AIWorkspaceView({
   initialTool,
   initialPrompt,
   initialSubjectId,
+  initialNoteId,
 }: AIWorkspaceViewProps) {
   const { showToast } = useToast();
   const prefersReducedMotion = useReducedMotion();
@@ -160,6 +162,9 @@ export function AIWorkspaceView({
 
   // Live streaming state
   const [streaming, setStreaming] = useState(false);
+  const [streamingStatus, setStreamingStatus] = useState<
+    'VALIDATING' | 'QUEUED' | 'PROCESSING' | 'RECOVERING' | null
+  >(null);
   const [streamingIntent, setStreamingIntent] = useState<UnifiedAIIntent>('TUTOR');
   const [streamingText, setStreamingText] = useState('');
   const [streamingPayload, setStreamingPayload] = useState<Record<string, unknown> | null>(null);
@@ -175,6 +180,7 @@ export function AIWorkspaceView({
   const [whiteboardOpen, setWhiteboardOpen] = useState<boolean>(false);
 
   const abortRef = useRef<AbortController | null>(null);
+  const activeJobIdRef = useRef<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -293,6 +299,12 @@ export function AIWorkspaceView({
   useEffect(() => {
     if (initialSubjectId !== undefined) setSubjectId(initialSubjectId || '');
   }, [initialSubjectId]);
+
+  useEffect(() => {
+    if (initialNoteId) {
+      setSelectedNoteIds((prev) => Array.from(new Set([...prev, initialNoteId])));
+    }
+  }, [initialNoteId]);
 
   const loadOverview = useCallback(async () => {
     try {
@@ -472,12 +484,25 @@ export function AIWorkspaceView({
     }
   };
 
+  const handleStopStreaming = useCallback(() => {
+    const jobId = activeJobIdRef.current;
+    abortRef.current?.abort();
+    if (jobId) {
+      activeJobIdRef.current = null;
+      void apiFetch(`/api/ai/jobs/${jobId}/cancel`, { method: 'POST' }).catch(() => {});
+    }
+  }, []);
+
   const handleSend = async (overrideMessage?: string, overrideIntent?: UnifiedAIIntent | 'AUTO') => {
     const trimmed = (overrideMessage ?? inputText).trim();
     if ((!trimmed && selectedDocIds.length === 0) || streaming) return;
 
     const effectiveIntentHint = overrideIntent ?? intentHint;
     const displayText = trimmed || 'Analiza el documento o fotografía adjunta.';
+    const idempotencyKey =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 
     const optimisticUserMsg: AIMessageItem = {
       id: `tmp-user-${Date.now()}`,
@@ -498,10 +523,12 @@ export function AIWorkspaceView({
     setMessages((prev) => [...prev, optimisticUserMsg]);
     if (!overrideMessage) setInputText('');
     setStreaming(true);
+    setStreamingStatus('VALIDATING');
     setStreamingIntent(effectiveIntentHint === 'AUTO' ? 'TUTOR' : effectiveIntentHint);
     setStreamingText('');
     setStreamingPayload(null);
     setWhiteboardIsStreaming(false);
+    activeJobIdRef.current = null;
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -522,6 +549,7 @@ export function AIWorkspaceView({
           requestedIntent: effectiveIntentHint === 'AUTO' ? undefined : effectiveIntentHint,
           documentIds: selectedDocIds,
           noteIds: selectedNoteIds,
+          idempotencyKey,
         }),
         signal: controller.signal,
       });
@@ -529,8 +557,20 @@ export function AIWorkspaceView({
       if (!response.ok || !response.body) {
         let errMessage = 'Error al conectar con MyStudent AI.';
         try {
-          const errJson = (await response.json()) as { error?: string };
-          if (errJson?.error) errMessage = errJson.error;
+          const errJson = (await response.json()) as { error?: string; cycleRenewsAt?: string };
+          if (errJson?.error) {
+            errMessage = errJson.error;
+            if (errJson.cycleRenewsAt) {
+              const renewDate = new Date(errJson.cycleRenewsAt).toLocaleDateString('es-ES', {
+                day: '2-digit',
+                month: 'long',
+                year: 'numeric',
+              });
+              if (!errMessage.includes(renewDate)) {
+                errMessage = `${errMessage} (Renovación: ${renewDate})`;
+              }
+            }
+          }
         } catch {
           // ignore parse failure
         }
@@ -546,11 +586,11 @@ export function AIWorkspaceView({
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
 
-        const rawEvents = buffer.split('\n\n');
+        const rawEvents = buffer.split(/\r?\n\r?\n/);
         buffer = rawEvents.pop() || '';
 
         for (const chunk of rawEvents) {
-          const lines = chunk.split('\n');
+          const lines = chunk.split(/\r?\n/);
           let eventType = 'message';
           let dataStr = '';
           for (const line of lines) {
@@ -564,13 +604,24 @@ export function AIWorkspaceView({
 
           try {
             const parsed = JSON.parse(dataStr) as Record<string, unknown>;
-            if (eventType === 'meta') {
+            if (eventType === 'status') {
+              const st = String(parsed.status || '').toUpperCase();
+              if (st === 'QUEUED' || st === 'PROCESSING' || st === 'RECOVERING' || st === 'VALIDATING') {
+                setStreamingStatus(st as 'VALIDATING' | 'QUEUED' | 'PROCESSING' | 'RECOVERING');
+              }
+              if (typeof parsed.jobId === 'string' && parsed.jobId) {
+                activeJobIdRef.current = parsed.jobId;
+              }
+            } else if (eventType === 'meta') {
               if (typeof parsed.conversationId === 'string') {
                 resolvedConvId = parsed.conversationId;
                 setActiveConvId(parsed.conversationId);
               }
               if (typeof parsed.intent === 'string') {
                 setStreamingIntent(parsed.intent as UnifiedAIIntent);
+              }
+              if (typeof parsed.jobId === 'string' && parsed.jobId) {
+                activeJobIdRef.current = parsed.jobId;
               }
             } else if (eventType === 'intent') {
               if (typeof parsed.intent === 'string') {
@@ -624,9 +675,21 @@ export function AIWorkspaceView({
             } else if (eventType === 'structured_payload') {
               setStreamingPayload(parsed);
             } else if (eventType === 'delta' && typeof parsed.delta === 'string') {
+              setStreamingStatus('PROCESSING');
               setStreamingText((prev) => prev + parsed.delta);
             } else if (eventType === 'error') {
-              throw new Error(String(parsed.error || 'Error en la generación.'));
+              let sseErrMsg = String(parsed.error || 'Error en la generación.');
+              if (typeof parsed.cycleRenewsAt === 'string' && parsed.cycleRenewsAt) {
+                const renewDate = new Date(parsed.cycleRenewsAt).toLocaleDateString('es-ES', {
+                  day: '2-digit',
+                  month: 'long',
+                  year: 'numeric',
+                });
+                if (!sseErrMsg.includes(renewDate)) {
+                  sseErrMsg = `${sseErrMsg} (Renovación: ${renewDate})`;
+                }
+              }
+              throw new Error(sseErrMsg);
             }
           } catch (innerErr) {
             if (innerErr instanceof Error && innerErr.message && eventType === 'error') {
@@ -650,6 +713,10 @@ export function AIWorkspaceView({
           void loadMessages(resolvedConvId);
         }
       } else {
+        if (!overrideMessage && trimmed) {
+          setInputText((prev) => prev || trimmed);
+        }
+        setMessages((prev) => prev.filter((m) => m.id !== optimisticUserMsg.id));
         showToast(
           err instanceof Error ? err.message : 'No se pudo completar la consulta.',
           'error'
@@ -657,10 +724,12 @@ export function AIWorkspaceView({
       }
     } finally {
       setStreaming(false);
+      setStreamingStatus(null);
       setStreamingText('');
       setStreamingPayload(null);
       setWhiteboardIsStreaming(false);
       abortRef.current = null;
+      activeJobIdRef.current = null;
     }
   };
 
@@ -1229,7 +1298,11 @@ export function AIWorkspaceView({
                       <div className="flex items-center gap-2 text-xs font-medium text-blue-700 dark:text-blue-300">
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />
                         <span>
-                          {streamingIntent === 'WHITEBOARD'
+                          {streamingStatus === 'QUEUED'
+                            ? 'En cola esperando turno...'
+                            : streamingStatus === 'RECOVERING'
+                            ? 'Cambiando a proveedor de respaldo...'
+                            : streamingIntent === 'WHITEBOARD'
                             ? 'Escribiendo explicación en AIPizarra...'
                             : `Generando respuesta (${INTENT_LABELS[streamingIntent]})...`}
                         </span>
@@ -1387,7 +1460,7 @@ export function AIWorkspaceView({
               {streaming ? (
                 <button
                   type="button"
-                  onClick={() => abortRef.current?.abort()}
+                  onClick={handleStopStreaming}
                   className="inline-flex items-center gap-1.5 rounded-2xl bg-red-600 px-4 py-2.5 min-h-[44px] text-xs font-semibold text-white hover:bg-red-700 whitespace-nowrap shrink-0"
                 >
                   <Square className="w-3.5 h-3.5 fill-current" />

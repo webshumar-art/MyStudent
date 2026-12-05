@@ -7,6 +7,7 @@ import {
   getDbConnectionErrorMessage,
   getSafeDbDiagnostics,
   hasInvalidSupabaseDbVar,
+  isDatabaseConfigured,
 } from '../db/index.ts';
 
 export interface MigrationRunStatus {
@@ -18,6 +19,9 @@ export interface MigrationRunStatus {
 
 export async function runSupabaseMigrations(): Promise<MigrationRunStatus> {
   const provider = getDatabaseProvider();
+  if (!isDatabaseConfigured()) {
+    return { provider, applied: [], skipped: [] };
+  }
   if (provider === 'supabase') {
     if (hasInvalidSupabaseDbVar()) {
       return {

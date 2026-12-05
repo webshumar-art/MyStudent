@@ -17,6 +17,7 @@ import {
   Lock,
   Mail,
   MoreVertical,
+  Music2,
   Presentation,
   Scale,
   Search,
@@ -52,6 +53,7 @@ import { AdminRecruitmentPanel } from './AdminRecruitmentPanel.tsx';
 import { AdminAcademyPanel } from './AdminAcademyPanel.tsx';
 import { AdminLegalCompliancePanel } from './AdminLegalCompliancePanel.tsx';
 import { AdminAIPanel } from './AdminAIPanel.tsx';
+import { AdminAudioPanel } from './AdminAudioPanel.tsx';
 import { AdminUserDossierModal } from './AdminUserDossierModal.tsx';
 import type { UserRole } from '../../types/mystudent.ts';
 
@@ -66,6 +68,7 @@ type ControlTab =
   | 'academy'
   | 'legal'
   | 'ai'
+  | 'audio'
   | 'analytics'
   | 'notifications'
   | 'health'
@@ -204,7 +207,7 @@ interface ContactMessageRow {
   createdAt: string;
 }
 
-export function AdminView() {
+export function AdminView({ initialTab = 'overview' }: { initialTab?: ControlTab }) {
   const { profile } = useAuth();
   const { showToast } = useToast();
 
@@ -212,7 +215,17 @@ export function AdminView() {
   const isAdmin = profile?.role === 'ADMIN' || isSuperAdmin;
   const isStaff = isAdmin || profile?.role === 'MODERATOR';
 
-  const [tab, setTab] = useState<ControlTab>('overview');
+  const [tab, setTab] = useState<ControlTab>(() =>
+    initialTab === 'analytics' && !isAdmin ? 'overview' : initialTab
+  );
+
+  useEffect(() => {
+    if (initialTab === 'analytics' && !isAdmin) {
+      setTab('overview');
+    } else if (initialTab) {
+      setTab(initialTab);
+    }
+  }, [initialTab, isAdmin]);
   const [openUserMenuId, setOpenUserMenuId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [metrics, setMetrics] = useState<OverviewMetrics | null>(null);
@@ -746,6 +759,7 @@ export function AdminView() {
       items: [
         { id: 'academy', label: 'MyStudent Academy', icon: <GraduationCap className="w-3.5 h-3.5" />, academyOnly: true },
         { id: 'ai', label: 'MyStudent AI', icon: <Sparkles className="w-3.5 h-3.5" />, adminOnly: true },
+        { id: 'audio', label: 'Música y Audio', icon: <Music2 className="w-3.5 h-3.5" />, adminOnly: true },
         { id: 'legal', label: 'Legal y cumplimiento', icon: <Scale className="w-3.5 h-3.5" />, adminOnly: true },
       ],
     },
@@ -2106,6 +2120,9 @@ export function AdminView() {
 
           {/* 15. INTELIGENCIA ARTIFICIAL */}
           {tab === 'ai' && isAdmin && <AdminAIPanel />}
+
+          {/* 16. MÚSICA Y AUDIO DE ESTUDIO */}
+          {tab === 'audio' && isAdmin && <AdminAudioPanel />}
         </>
       )}
 
