@@ -3,6 +3,7 @@ import {
   Bell,
   BookOpen,
   Calendar,
+  Gamepad2,
   Headphones,
   Home,
   LogOut,
@@ -142,6 +143,7 @@ export function AppShell({
   const primaryStudentNav: NavEntry[] = [
     { id: 'dashboard', label: t.nav.dashboard, icon: <Home className="w-4 h-4" /> },
     { id: 'study', label: 'Estudio', icon: <BookOpen className="w-4 h-4" /> },
+    { id: 'games', label: 'MyStudent Games', icon: <Gamepad2 className="w-4 h-4" /> },
     {
       id: 'ai',
       label: 'MyStudent AI',
@@ -164,6 +166,7 @@ export function AppShell({
   const resolveHeaderTitle = (): string => {
     if (currentRoute === 'dashboard') return 'Inicio';
     if (currentRoute === 'ai') return 'MyStudent AI';
+    if (currentRoute === 'games') return 'MyStudent Games · Hide & Seek';
     if (currentRoute === 'calendar') {
       const sub = activeSubTab && CALENDAR_SUBTAB_LABELS[activeSubTab];
       return sub && sub !== 'Calendario' ? `Calendario · ${sub}` : 'Calendario';

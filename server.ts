@@ -27,6 +27,7 @@ import studyRoomsRoutes from './src/routes/studyRooms.ts';
 import audioRoutes from './src/routes/audio.ts';
 import { ensureAudioCatalogSeeded } from './src/services/audio/catalogSeed.ts';
 import { attachWebSocketServer } from './src/services/realtime.ts';
+import { attachHideAndSeekWebSocketServer } from './src/services/games/hideAndSeek/websocket.ts';
 import { ensureAcademyAndLegalCatalogs } from './src/services/academy-legal-seed.ts';
 import {
   db,
@@ -48,7 +49,10 @@ import { recoverStaleJobs } from './src/services/ai/AIQueueService.ts';
 dotenv.config();
 
 export const app = express();
-const PORT = 3000;
+const configuredPort = Number.parseInt(process.env.PORT || '3000', 10);
+const PORT = Number.isSafeInteger(configuredPort) && configuredPort > 0 && configuredPort <= 65_535
+  ? configuredPort
+  : 3000;
 let lastMigrationStatus: MigrationRunStatus | null = null;
 
 // Stripe webhook signature verification requires exact unparsed raw Buffer BEFORE express.json()
@@ -192,6 +196,7 @@ app.use((err: Error & { code?: string }, req: Request, res: Response, _next: Nex
 
 const httpServer = http.createServer(app);
 attachWebSocketServer(httpServer);
+attachHideAndSeekWebSocketServer(httpServer);
 
 async function setupFrontend() {
   if (process.env.NODE_ENV !== 'production') {

@@ -57,6 +57,9 @@ export function normalizeRouteTarget(
       return { route: 'dashboard' };
     case 'ai':
       return { route: 'ai' };
+    case 'games':
+    case 'hide_and_seek':
+      return { route: 'games', subTab: 'hide-and-seek' };
     case 'calendar':
       return {
         route: 'calendar',
@@ -121,6 +124,8 @@ export function buildPathForTarget(route: AppRoute, subTab?: string): string {
       return (subTab && STUDY_SUBTAB_PATHS[subTab]) || '/estudio';
     case 'ai':
       return '/ai';
+    case 'games':
+      return '/games/hide-and-seek';
     case 'calendar':
       return (subTab && CALENDAR_SUBTAB_PATHS[subTab]) || '/calendario';
     case 'community':
@@ -145,6 +150,9 @@ export function parsePathnameToTarget(pathname: string, role?: UserRole): Normal
   }
   if (head === 'ai') {
     return { route: 'ai' };
+  }
+  if (head === 'games' || head === 'game') {
+    return { route: 'games', subTab: 'hide-and-seek' };
   }
   if (head === 'calendario' || head === 'calendar') {
     if (tail === 'horario' || tail === 'schedule') return { route: 'calendar', subTab: 'schedule' };

@@ -387,7 +387,8 @@ export type AppRoute =
   | 'community'
   | 'calendar'
   | 'profile'
-  | 'admin';
+  | 'admin'
+  | 'games';
 
 export type LegacyAppRoute =
   | 'academic'
@@ -399,6 +400,7 @@ export type LegacyAppRoute =
   | 'messages'
   | 'gamification'
   | 'sanctuary3d'
+  | 'hide_and_seek'
   | 'academy'
   | 'legal'
   | 'recruitment'
@@ -611,4 +613,3 @@ export interface ComprehensiveAnalyticsData {
     studyMinutes: number;
   }>;
 }
-

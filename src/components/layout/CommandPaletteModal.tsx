@@ -6,6 +6,7 @@ import {
   CheckSquare,
   FilePlus2,
   FileText,
+  Gamepad2,
   GraduationCap,
   Home,
   Loader2,
@@ -202,6 +203,17 @@ export function CommandPaletteModal({
         icon: <Home className="w-4 h-4 text-slate-500" />,
         onSelect: () => {
           onNavigate('dashboard');
+          onClose();
+        },
+      },
+      {
+        id: 'nav-games-hide-and-seek',
+        group: 'Navegación',
+        title: 'MyStudent Games · Hide & Seek',
+        subtitle: 'Abrir el lobby multijugador',
+        icon: <Gamepad2 className="w-4 h-4 text-slate-500" />,
+        onSelect: () => {
+          onNavigate('games', 'hide-and-seek');
           onClose();
         },
       },

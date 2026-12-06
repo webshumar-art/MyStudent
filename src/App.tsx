@@ -60,6 +60,11 @@ const AdminView = lazy(() =>
 const CalendarHubView = lazy(() =>
   import('./modules/calendar/CalendarHubView.tsx').then((m) => ({ default: m.CalendarHubView }))
 );
+const HideAndSeekView = lazy(() =>
+  import('./modules/games/hideAndSeek/HideAndSeekView.tsx').then((m) => ({
+    default: m.HideAndSeekView,
+  }))
+);
 
 const PENDING_INVITE_KEY = 'mystudent_pending_invite';
 const PENDING_SHARE_KEY = 'mystudent_pending_share';
@@ -530,6 +535,8 @@ function AppContent() {
         )}
         {route === 'dashboard' && <DashboardView onNavigate={navigateTo} />}
         <Suspense fallback={<LoadingState rows={4} variant="workspace" label="Cargando módulo..." />}>
+          {route === 'games' && <HideAndSeekView />}
+
           {route === 'study' && (
             <StudyHubView
               activeSubTab={activeSubTab}
