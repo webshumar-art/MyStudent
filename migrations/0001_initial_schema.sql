@@ -1,0 +1,12 @@
+-- MyStudent PostgreSQL Migration 0001
+-- Generada a partir del esquema normalizado en src/db/schema.ts (Drizzle Kit / Cloud SQL PostgreSQL).
+-- Todas las entidades principales utilizan UUID (gen_random_uuid()), claves foráneas e índices de rendimiento.
+-- Las tablas de usuario comienzan completamente vacías.
+
+-- 1. profiles (identidad académica, rol protegido en servidor, XP y nivel)
+-- 2. subjects, tasks, exams, calendar_events, notes, grades (módulo académico)
+-- 3. classes, class_members, class_invitations (clases con códigos únicos y revocables)
+-- 4. study_groups, group_members, group_invitations (grupos independientes)
+-- 5. friendships, user_blocks, conversations, conversation_members, messages (social y mensajería)
+-- 6. achievements, user_achievements, missions, user_missions, xp_transactions (gamificación idempotente)
+-- 7. notifications, reports, moderation_actions, support_tickets, support_messages, admin_logs, platform_settings, uploaded_files
