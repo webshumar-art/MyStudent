@@ -1,5 +1,6 @@
 import {
   makePartyActivityKey,
+  makeQuizArenaActivityKey,
   makeStudyRoomActivityKey,
   makeStudySessionActivityKey,
   type PersistentActivityItem,
@@ -20,6 +21,7 @@ export interface RecoveredActivitiesResult {
   studySession: PersistentStudySessionState | null;
   activeStudyRoomIds: string[];
   activePartyRoomId: string | null;
+  activeQuizArenaRoomId: string | null;
 }
 
 export function reconcileRecoveredActivities(opts: {
@@ -44,6 +46,7 @@ export function reconcileRecoveredActivities(opts: {
   let studySession: PersistentStudySessionState | null = null;
   const activeStudyRoomIds: string[] = [];
   let activePartyRoomId: string | null = null;
+  let activeQuizArenaRoomId: string | null = null;
 
   if (opts.serverPayload) {
     const serverMs = Date.parse(opts.serverPayload.serverTime);
@@ -54,12 +57,15 @@ export function reconcileRecoveredActivities(opts: {
     const { reconciled, activities } = opts.serverPayload;
     const validStudyRoomIds = new Set(reconciled.studyRooms.map((r) => r.roomId));
     const validPartyRoomIds = new Set(reconciled.partyRooms.map((r) => r.roomId));
+    const validQuizArenaRoomIds = new Set((reconciled.quizArenaRooms || []).map((q) => q.roomId));
 
     // Prune stale local rooms/sessions contradicted by server ground truth
     for (const [key, item] of Array.from(map.entries())) {
       if (item.kind === 'STUDY_ROOM' && !validStudyRoomIds.has(item.resourceId)) {
         map.delete(key);
       } else if (item.kind === 'PARTY_MATCH' && !validPartyRoomIds.has(item.resourceId)) {
+        map.delete(key);
+      } else if (item.kind === 'QUIZ_ARENA_MATCH' && !validQuizArenaRoomIds.has(item.resourceId)) {
         map.delete(key);
       } else if (
         item.kind === 'STUDY_SESSION' &&
@@ -74,6 +80,7 @@ export function reconcileRecoveredActivities(opts: {
       if (!srv || srv.status === 'COMPLETED') continue;
       if (srv.kind === 'STUDY_ROOM' && !validStudyRoomIds.has(srv.resourceId)) continue;
       if (srv.kind === 'PARTY_MATCH' && !validPartyRoomIds.has(srv.resourceId)) continue;
+      if (srv.kind === 'QUIZ_ARENA_MATCH' && !validQuizArenaRoomIds.has(srv.resourceId)) continue;
       const existing = map.get(srv.activityKey);
       if (!existing || Date.parse(srv.updatedAt) >= Date.parse(existing.updatedAt)) {
         map.set(srv.activityKey, { ...srv });
@@ -172,6 +179,38 @@ export function reconcileRecoveredActivities(opts: {
         },
       });
     }
+    if (reconciled.quizArenaRooms?.[0]) {
+      const q = reconciled.quizArenaRooms[0];
+      activeQuizArenaRoomId = q.roomId;
+      const key = makeQuizArenaActivityKey(q.roomId);
+      const existing = map.get(key);
+      map.set(key, {
+        ...(existing || {}),
+        activityKey: key,
+        kind: 'QUIZ_ARENA_MATCH',
+        resourceId: q.roomId,
+        title: q.title || `Quiz Arena · ${q.code}`,
+        subtitle:
+          q.status === 'ACTIVE'
+            ? `Partida en directo · ${q.mode.replace('QUIZ_', '')}`
+            : `Sala ${q.code} · Lobby`,
+        route: 'quiz_arena',
+        subTab: null,
+        status: 'ACTIVE',
+        sessionId: opts.sessionId,
+        activeTabId: opts.tabId,
+        startedAt: existing?.startedAt || q.lastSeenAt,
+        lastHeartbeatAt: new Date(nowMs).toISOString(),
+        updatedAt: new Date(nowMs).toISOString(),
+        state: {
+          ...(existing?.state || {}),
+          roomId: q.roomId,
+          code: q.code,
+          status: q.status,
+          mode: q.mode,
+        },
+      });
+    }
   } else {
     // Offline local recovery: preserve rooms/studySession present in cache
     for (const item of map.values()) {
@@ -179,6 +218,8 @@ export function reconcileRecoveredActivities(opts: {
         activeStudyRoomIds.push(item.resourceId);
       } else if (item.kind === 'PARTY_MATCH' && item.resourceId && !activePartyRoomId) {
         activePartyRoomId = item.resourceId;
+      } else if (item.kind === 'QUIZ_ARENA_MATCH' && item.resourceId && !activeQuizArenaRoomId) {
+        activeQuizArenaRoomId = item.resourceId;
       } else if (item.kind === 'STUDY_SESSION' && item.state) {
         const s = item.state as unknown as PersistentStudySessionState;
         if (s?.sessionId) studySession = s;
@@ -214,6 +255,7 @@ export function reconcileRecoveredActivities(opts: {
     studySession,
     activeStudyRoomIds,
     activePartyRoomId,
+    activeQuizArenaRoomId,
   };
 }
 

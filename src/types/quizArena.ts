@@ -30,11 +30,31 @@ export type QuizEventKey =
 
 export type QuizMatchPhase =
   | 'COUNTDOWN'
-  | 'QUESTION'
-  | 'REVEAL'
-  | 'EVENT'
+  | 'QUESTION_INTRO'
+  | 'ANSWERING'
+  | 'ANSWER_LOCKED'
+  | 'ANSWER_REVEAL'
+  | 'QUESTION_RESULTS'
+  | 'LEADERBOARD'
+  | 'NEXT_QUESTION'
   | 'PODIUM'
   | 'ENDED';
+
+export type QuizQuestionOrder = 'ORIGINAL' | 'SHUFFLED';
+
+export interface QuizRoomConfig {
+  questionCountLimit: number | null;
+  questionDurationSec: number | null;
+  leaderboardDurationSec: number;
+  allowCustomNicknames: boolean;
+  allowAnswerChange: boolean;
+  questionOrder: QuizQuestionOrder;
+}
+
+export interface QuizNicknameRules {
+  minLength: number;
+  maxLength: number;
+}
 
 export interface QuizQuestionOption {
   id: string;
@@ -53,14 +73,68 @@ export interface QuizQuestionPublic {
   timeLimitSec: number;
   difficulty: QuizDifficulty;
   pointsBase: number;
-  /** Only revealed during REVEAL or when editing/previewing own quiz */
+  /** Only revealed during ANSWER_REVEAL / QUESTION_RESULTS / PODIUM or when editing own quiz */
   explanation?: string;
   correctAnswer?: Record<string, unknown>;
+}
+
+export interface QuizQuestionDistributionOption {
+  optionId: string;
+  label: string;
+  count: number;
+  percentage: number;
+  isCorrect: boolean;
+}
+
+export interface QuizQuestionResultsSummary {
+  roundIndex: number;
+  totalPlayers: number;
+  answeredCount: number;
+  correctCount: number;
+  incorrectCount: number;
+  unansweredCount: number;
+  distribution: QuizQuestionDistributionOption[];
+}
+
+export interface QuizIntermissionLeaderboardEntry {
+  userId: string;
+  displayName: string;
+  accountDisplayName: string;
+  isCustomNickname: boolean;
+  avatarId: string;
+  avatarColor: string;
+  avatarUrl: string | null;
+  teamKey: 'NONE' | 'TEAM_A' | 'TEAM_B';
+  rank: number;
+  previousRank: number | null;
+  rankDelta: number;
+  score: number;
+  roundPoints: number;
+  gapToAhead: number;
+  aheadPlayerName: string | null;
+  gapToLeader: number;
+  correctCount: number;
+  streak: number;
+  status: string;
+}
+
+export interface QuizIntermissionLeaderboard {
+  roundIndex: number;
+  totalRounds: number;
+  personalMessage: string;
+  myRank: number | null;
+  myScore: number;
+  myRankDelta: number;
+  tiedAtMyRank: boolean;
+  entries: QuizIntermissionLeaderboardEntry[];
 }
 
 export interface QuizArenaPlayerState {
   userId: string;
   displayName: string;
+  accountDisplayName?: string;
+  customNickname?: string | null;
+  isCustomNickname?: boolean;
   username: string | null;
   avatarUrl: string | null;
   equippedFrameId: string | null;
@@ -102,6 +176,7 @@ export interface QuizArenaRoomSnapshot {
     quizId: string;
     quizTitle: string;
     quizSubject: string;
+    totalQuizQuestions: number;
     mode: QuizArenaMode;
     visibility: 'PUBLIC' | 'PRIVATE';
     status: 'LOBBY' | 'ACTIVE' | 'ENDED' | 'CANCELLED';
@@ -110,6 +185,8 @@ export interface QuizArenaRoomSnapshot {
     powerupsEnabled: boolean;
     autoEventsEnabled: boolean;
     teamMode: boolean;
+    config: QuizRoomConfig;
+    nicknameRules: QuizNicknameRules;
     currentMatchId: string | null;
   };
   players: QuizArenaPlayerState[];
@@ -127,15 +204,21 @@ export interface QuizArenaRoomSnapshot {
     teamsScore: { TEAM_A: number; TEAM_B: number };
     currentQuestion: QuizQuestionPublic | null;
     eliminatedHiddenCount: number;
+    answeredInRoundCount: number;
+    activeEligibleCount: number;
     roundSummary?: {
       correctCount: number;
       answeredCount: number;
       eliminatedUserIds: string[];
       eventBanner?: string | null;
     };
+    questionResults?: QuizQuestionResultsSummary | null;
+    intermissionLeaderboard?: QuizIntermissionLeaderboard | null;
     podium?: Array<{
       userId: string;
       displayName: string;
+      accountDisplayName?: string;
+      isCustomNickname?: boolean;
       avatarId: string;
       avatarColor: string;
       avatarUrl: string | null;
@@ -151,8 +234,10 @@ export interface QuizArenaRoomSnapshot {
   } | null;
   myAnswer: {
     roundIndex: number;
-    isCorrect: boolean;
+    submitted: boolean;
+    isCorrect: boolean | null;
     pointsAwarded: number;
+    basePoints: number;
     speedBonus: number;
     streakBonus: number;
     responseMs: number;

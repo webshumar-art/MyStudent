@@ -82,15 +82,16 @@ function extractGoogleBearer(req: Request): string {
   return '';
 }
 
-function buildCanvaAuthorizeUrl(state: string, codeChallenge: string): string {
+function buildCanvaAuthorizeUrl(state: string, codeChallenge: string, customRedirectUri?: string): string {
   const clientId = (process.env['CANVA_CLIENT_ID'] || '').trim();
   if (!clientId) {
     throw new Error('Falta configurar CANVA_CLIENT_ID en las variables del servidor.');
   }
+  const redirectUri = customRedirectUri || getProviderRedirectUri('canva');
   const params = new URLSearchParams({
     response_type: 'code',
     client_id: clientId,
-    redirect_uri: getProviderRedirectUri('canva'),
+    redirect_uri: redirectUri,
     scope: 'design:meta:read design:content:read',
     state,
     code_challenge: codeChallenge,
@@ -368,7 +369,7 @@ router.get('/oauth/:provider/url', async (req: AuthRequest, res) => {
       });
     }
 
-    const redirectUri = getProviderRedirectUri(provider);
+    const redirectUri = getProviderRedirectUri(provider, req);
     const { state, nonce, codeChallenge } = createOAuthStateEntry({
       provider,
       userId: req.profile!.id,
@@ -385,8 +386,8 @@ router.get('/oauth/:provider/url', async (req: AuthRequest, res) => {
 
     const url =
       provider === 'spotify'
-        ? buildSpotifyAuthorizeUrl(state)
-        : buildCanvaAuthorizeUrl(state, codeChallenge);
+        ? buildSpotifyAuthorizeUrl(state, redirectUri)
+        : buildCanvaAuthorizeUrl(state, codeChallenge, redirectUri);
 
     res.json({ url, provider, redirectUri });
   } catch (err) {

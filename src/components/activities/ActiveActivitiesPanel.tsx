@@ -13,6 +13,7 @@ import {
   Presentation,
   Sparkles,
   Square,
+  Trophy,
   X,
 } from 'lucide-react';
 import {
@@ -34,6 +35,8 @@ function renderKindIcon(kind: ActivityKind) {
       return <Sparkles className="w-3.5 h-3.5 text-violet-500" />;
     case 'HIDE_SEEK_MATCH':
       return <Gamepad2 className="w-3.5 h-3.5 text-amber-500" />;
+    case 'QUIZ_ARENA_MATCH':
+      return <Trophy className="w-3.5 h-3.5 text-indigo-500" />;
     case 'STUDY_SESSION':
       return <BookOpen className="w-3.5 h-3.5 text-blue-500" />;
     case 'TIMER':
@@ -98,7 +101,9 @@ export function ActiveActivitiesPanel() {
   const primaryClock = getActivityElapsedLabel(primary, nowMs);
   const isMaskedGame =
     quickSwitchPrivacy &&
-    (primary.kind === 'PARTY_MATCH' || primary.kind === 'HIDE_SEEK_MATCH');
+    (primary.kind === 'PARTY_MATCH' ||
+      primary.kind === 'HIDE_SEEK_MATCH' ||
+      primary.kind === 'QUIZ_ARENA_MATCH');
   const triggerLabel = isMaskedGame
     ? 'Estudio activo'
     : primaryClock || `${activities.length} ${activities.length === 1 ? 'activa' : 'activas'}`;
@@ -189,7 +194,9 @@ export function ActiveActivitiesPanel() {
               const clock = getActivityElapsedLabel(item, nowMs);
               const maskedItem =
                 quickSwitchPrivacy &&
-                (item.kind === 'PARTY_MATCH' || item.kind === 'HIDE_SEEK_MATCH');
+                (item.kind === 'PARTY_MATCH' ||
+                  item.kind === 'HIDE_SEEK_MATCH' ||
+                  item.kind === 'QUIZ_ARENA_MATCH');
               const displayTitle = maskedItem ? 'Sesión de repaso' : item.title;
               const displaySubtitle = maskedItem
                 ? 'Actividad en segundo plano'

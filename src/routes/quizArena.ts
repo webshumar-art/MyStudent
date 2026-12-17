@@ -30,6 +30,7 @@ import {
   togglePlayerReady,
   toggleQuizFavorite,
   triggerManualEvent,
+  updatePlayerNickname,
   updateRoomSettings,
 } from '../services/quizArena/QuizArenaService.ts';
 import type { QuizEventKey, QuizPowerupKey } from '../types/quizArena.ts';
@@ -72,6 +73,7 @@ router.get('/overview', async (req: AuthRequest, res) => {
     res.json({
       categories: meta.categories,
       events: meta.events,
+      nicknameRules: meta.nicknameRules,
       publicRooms,
       featuredQuizzes: featuredQuizzes.slice(0, 12),
       stats: statsData.stats,
@@ -92,6 +94,9 @@ router.get('/quizzes', async (req: AuthRequest, res) => {
       scope: typeof req.query.scope === 'string' ? req.query.scope : 'all',
       categoryId: typeof req.query.categoryId === 'string' ? req.query.categoryId : undefined,
       subject: typeof req.query.subject === 'string' ? req.query.subject : undefined,
+      language: typeof req.query.language === 'string' ? req.query.language : undefined,
+      difficulty: typeof req.query.difficulty === 'string' ? req.query.difficulty : undefined,
+      educationLevel: typeof req.query.educationLevel === 'string' ? req.query.educationLevel : undefined,
       search: typeof req.query.search === 'string' ? req.query.search : undefined,
       sort: typeof req.query.sort === 'string' ? req.query.sort : 'popular',
     });
@@ -99,6 +104,29 @@ router.get('/quizzes', async (req: AuthRequest, res) => {
   } catch (error) {
     console.error('GET /quiz-arena/quizzes error:', error);
     res.status(500).json({ error: 'No se pudieron listar los quizzes.' });
+  }
+});
+
+router.post('/quizzes/:id/submit-review', async (req: AuthRequest, res) => {
+  try {
+    const [existing] = await db.select().from(qaQuizzes).where(eq(qaQuizzes.id, req.params.id)).limit(1);
+    if (!existing) return res.status(404).json({ error: 'Quiz no encontrado.' });
+    if (existing.creatorId !== req.profile!.id && !isAdminRole(req.profile!.role)) {
+      return res.status(403).json({ error: 'Sin permisos para enviar este quiz a revisión.' });
+    }
+    const [updated] = await db
+      .update(qaQuizzes)
+      .set({
+        status: 'UNDER_REVIEW',
+        visibility: existing.visibility === 'PRIVATE' ? 'PUBLIC' : existing.visibility,
+        moderationReason: '',
+        updatedAt: new Date(),
+      })
+      .where(eq(qaQuizzes.id, existing.id))
+      .returning();
+    res.json({ quiz: updated });
+  } catch {
+    res.status(400).json({ error: 'No se pudo enviar el quiz a revisión.' });
   }
 });
 
@@ -208,6 +236,7 @@ router.post('/rooms/join', async (req: AuthRequest, res) => {
       code: req.body.code,
       avatarId: req.body.avatarId,
       avatarColor: req.body.avatarColor,
+      customNickname: req.body.customNickname,
     });
     res.json({ snapshot });
   } catch (error) {
@@ -221,6 +250,15 @@ router.get('/rooms/:id/snapshot', async (req: AuthRequest, res) => {
     res.json({ snapshot });
   } catch (error) {
     res.status(404).json({ error: error instanceof Error ? error.message : 'Sala no encontrada.' });
+  }
+});
+
+router.post('/rooms/:id/reconnect', async (req: AuthRequest, res) => {
+  try {
+    const snapshot = await joinRoom(req.profile!.id, { roomId: req.params.id });
+    res.json({ snapshot });
+  } catch (error) {
+    res.status(400).json({ error: error instanceof Error ? error.message : 'No se pudo reconectar a la sala.' });
   }
 });
 
@@ -271,6 +309,15 @@ router.patch('/rooms/:id/settings', async (req: AuthRequest, res) => {
     res.json({ snapshot });
   } catch (error) {
     res.status(400).json({ error: error instanceof Error ? error.message : 'No se pudieron actualizar ajustes.' });
+  }
+});
+
+router.patch('/rooms/:id/nickname', async (req: AuthRequest, res) => {
+  try {
+    const snapshot = await updatePlayerNickname(req.profile!.id, req.params.id, req.body.nickname);
+    res.json({ snapshot });
+  } catch (error) {
+    res.status(400).json({ error: error instanceof Error ? error.message : 'No se pudo actualizar el apodo.' });
   }
 });
 

@@ -50,6 +50,7 @@ import { startQuizArenaClockTicker } from './src/services/quizArena/QuizArenaSer
 import { startGradePublicationTicker } from './src/services/family/GradePublicationService.ts';
 import { ensureAudioCatalogSeeded } from './src/services/audio/catalogSeed.ts';
 import { ensureAdvancedCatalogsSeeded } from './src/services/advancedSeed.ts';
+import { syncSeasonLifecycles } from './src/services/seasons/SeasonsService.ts';
 import { attachWebSocketServer } from './src/services/realtime.ts';
 import { attachHideAndSeekWebSocketServer } from './src/services/games/hideAndSeek/websocket.ts';
 import { attachVoiceWebSocketServer } from './src/services/voice/VoiceGateway.ts';
@@ -331,6 +332,7 @@ async function bootstrap() {
         void ensureAcademyAndLegalCatalogs();
         void ensureAudioCatalogSeeded();
         void ensureAdvancedCatalogsSeeded();
+        void syncSeasonLifecycles(true);
         void cleanupExpiredTempDocuments();
         void recoverStaleJobs(120);
         void pruneExpiredActivityLogs(true);
@@ -346,9 +348,10 @@ async function bootstrap() {
       void pruneExpiredActivityLogs(false);
     }, 15 * 60_000).unref();
 
-    // Periodic recovery for stale AI queue jobs & orphan credit reservations (every 60s)
+    // Periodic recovery for stale AI queue jobs & season lifecycle transitions (every 60s)
     setInterval(() => {
       void recoverStaleJobs(120);
+      void syncSeasonLifecycles();
     }, 60_000).unref();
   }
 }

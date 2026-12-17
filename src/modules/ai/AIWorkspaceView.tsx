@@ -1628,101 +1628,80 @@ export function AIWorkspaceView({
       </div>
 
       {/* Documents & Usage Modal */}
-      {documentsModalOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 backdrop-blur-sm p-4"
-          onClick={() => setDocumentsModalOpen(false)}
-        >
-          <div
-            className="w-full max-w-5xl max-h-[88vh] overflow-y-auto ms-spotlight-glass rounded-[var(--ms-radius-card)] p-5 sm:p-6 space-y-5"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between gap-3">
-              <div>
-                <h2 className="font-display text-lg font-bold text-[var(--ms-text)]">
-                  Documentos, consumo y créditos
-                </h2>
-                <p className="text-xs text-[var(--ms-text-muted)]">
-                  Gestiona tu biblioteca de estudio IA y consulta tus movimientos de créditos.
+      <Modal
+        open={documentsModalOpen}
+        onClose={() => setDocumentsModalOpen(false)}
+        icon={<FolderOpen className="w-5 h-5" />}
+        eyebrow="Biblioteca IA y créditos"
+        title="Documentos, consumo y créditos"
+        subtitle="Gestiona tu biblioteca de estudio IA y consulta tus movimientos de créditos."
+        maxWidthClass="max-w-5xl"
+      >
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          <div className="lg:col-span-7">
+            <DocumentUploaderPanel
+              documents={overview.documents}
+              subjects={overview.subjects}
+              maxFileBytes={credits.planLimits.maxFileBytes}
+              retentionDays={overview.retentionDays}
+              onDocumentsChanged={loadOverview}
+              onDeleteDocument={handleDeleteDocument}
+            />
+          </div>
+
+          <section className="lg:col-span-5 ms-surface rounded-2xl p-4 sm:p-5 space-y-4 h-fit">
+            <h3 className="font-display text-base font-semibold text-[var(--ms-text)]">
+              Consumo mensual y movimientos
+            </h3>
+
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div className="rounded-xl ms-surface-inset p-3">
+                <p className="text-[var(--ms-text-muted)]">Consultas este mes</p>
+                <p className="mt-1 font-mono text-lg font-bold tabular-nums text-[var(--ms-text)]">
+                  {overview.usage.monthTotals.requests}
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setDocumentsModalOpen(false)}
-                aria-label="Cerrar documentos y consumo"
-                className="rounded-xl p-2 min-w-[44px] min-h-[44px] flex items-center justify-center text-[var(--ms-text-muted)] hover:bg-[var(--ms-surface-inset)]"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-              <div className="lg:col-span-7">
-                <DocumentUploaderPanel
-                  documents={overview.documents}
-                  subjects={overview.subjects}
-                  maxFileBytes={credits.planLimits.maxFileBytes}
-                  retentionDays={overview.retentionDays}
-                  onDocumentsChanged={loadOverview}
-                  onDeleteDocument={handleDeleteDocument}
-                />
+              <div className="rounded-xl ms-surface-inset p-3">
+                <p className="text-[var(--ms-text-muted)]">Créditos consumidos</p>
+                <p className="mt-1 font-mono text-lg font-bold tabular-nums text-[var(--ms-text)]">
+                  {overview.usage.monthTotals.creditsUsed}
+                </p>
               </div>
-
-              <section className="lg:col-span-5 ms-surface rounded-2xl p-4 sm:p-5 space-y-4 h-fit">
-                <h3 className="font-display text-base font-semibold text-[var(--ms-text)]">
-                  Consumo mensual y movimientos
-                </h3>
-
-                <div className="grid grid-cols-2 gap-3 text-xs">
-                  <div className="rounded-xl ms-surface-inset p-3">
-                    <p className="text-[var(--ms-text-muted)]">Consultas este mes</p>
-                    <p className="mt-1 font-mono text-lg font-bold tabular-nums text-[var(--ms-text)]">
-                      {overview.usage.monthTotals.requests}
-                    </p>
-                  </div>
-                  <div className="rounded-xl ms-surface-inset p-3">
-                    <p className="text-[var(--ms-text-muted)]">Créditos consumidos</p>
-                    <p className="mt-1 font-mono text-lg font-bold tabular-nums text-[var(--ms-text)]">
-                      {overview.usage.monthTotals.creditsUsed}
-                    </p>
-                  </div>
-                </div>
-
-                <div className="space-y-2">
-                  <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                    Historial reciente de créditos
-                  </p>
-                  <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-64 overflow-y-auto text-xs">
-                    {credits.recentTransactions.length === 0 ? (
-                      <p className="py-4 text-slate-400">Sin movimientos registrados aún.</p>
-                    ) : (
-                      credits.recentTransactions.map((tx) => (
-                        <div key={tx.id} className="py-2.5 flex items-center justify-between gap-2">
-                          <div className="min-w-0">
-                            <p className="text-slate-800 dark:text-slate-200 truncate">{tx.reason}</p>
-                            <p className="text-[11px] text-slate-400 tabular-nums">
-                              {new Date(tx.createdAt).toLocaleString('es-ES')}
-                            </p>
-                          </div>
-                          <span
-                            className={`font-mono font-semibold tabular-nums shrink-0 ${
-                              tx.delta >= 0
-                                ? 'text-emerald-600'
-                                : 'text-slate-600 dark:text-slate-300'
-                            }`}
-                          >
-                            {tx.delta >= 0 ? `+${tx.delta}` : tx.delta}
-                          </span>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                </div>
-              </section>
             </div>
-          </div>
+
+            <div className="space-y-2">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ms-text-muted)]">
+                Historial reciente de créditos
+              </p>
+              <div className="divide-y divide-[var(--ms-border-subtle)] max-h-64 overflow-y-auto text-xs">
+                {credits.recentTransactions.length === 0 ? (
+                  <p className="py-4 text-[var(--ms-text-muted)]">Sin movimientos registrados aún.</p>
+                ) : (
+                  credits.recentTransactions.map((tx) => (
+                    <div key={tx.id} className="py-2.5 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-[var(--ms-text)] truncate">{tx.reason}</p>
+                        <p className="text-[11px] text-[var(--ms-text-muted)] tabular-nums">
+                          {new Date(tx.createdAt).toLocaleString('es-ES')}
+                        </p>
+                      </div>
+                      <span
+                        className={`font-mono font-semibold tabular-nums shrink-0 ${
+                          tx.delta >= 0
+                            ? 'text-emerald-600'
+                            : 'text-[var(--ms-text-muted)]'
+                        }`}
+                      >
+                        {tx.delta >= 0 ? `+${tx.delta}` : tx.delta}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </section>
         </div>
-      )}
+      </Modal>
 
       <HomeworkCameraModal
         open={cameraOpen}

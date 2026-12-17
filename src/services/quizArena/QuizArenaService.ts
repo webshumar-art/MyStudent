@@ -29,11 +29,14 @@ import type {
   QuizMatchPhase,
   QuizPowerupKey,
   QuizQuestionOption,
+  QuizQuestionResultsSummary,
   QuizQuestionType,
+  QuizRoomConfig,
 } from '../../types/quizArena.ts';
 import { ensureAdvancedCatalogsSeeded } from '../advancedSeed.ts';
 import { awardXpAndEvaluate } from '../gamification.ts';
 import { recordMissionProgress } from '../missions/MissionsService.ts';
+import { getMergedPlatformSettings } from '../platformSettings.ts';
 import { broadcastToRoom, broadcastToUser, forceRemoveUserFromRoomRealtime } from '../realtime.ts';
 import {
   calculateQuizScore,
@@ -45,6 +48,15 @@ import {
   selectEventForRound,
   validateQuestionAnswer,
 } from './QuizEngine.ts';
+import {
+  buildQuestionDistributionStats,
+  computeIntermissionLeaderboard,
+  isAnswerRevealPhase,
+  sanitizeRoomConfig,
+  selectOrderedQuestions,
+  validateAndModerateNickname,
+} from './QuizCompetitiveEngine.ts';
+import { sanitizeQuizImageSource, sanitizeSafeHttpOrAppUrl } from '../../lib/urlSafety.ts';
 
 const roomLocks = new Map<string, Promise<unknown>>();
 function withRoomLock<T>(roomId: string, fn: () => Promise<T>): Promise<T> {
@@ -89,13 +101,22 @@ function sanitizeText(raw: unknown, maxLen: number): string {
     .slice(0, maxLen);
 }
 
+function toQuizNicknameRules(cfg: {
+  quizArenaConfig?: { nicknameMinLength?: number; nicknameMaxLength?: number };
+}): { minLength: number; maxLength: number } {
+  const minLength = Math.max(2, Number(cfg.quizArenaConfig?.nicknameMinLength || 2));
+  const maxLength = Math.min(30, Math.max(minLength + 2, Number(cfg.quizArenaConfig?.nicknameMaxLength || 18)));
+  return { minLength, maxLength };
+}
+
 // ==================== LIBRARY & QUIZZES ====================
 
 export async function getQuizArenaCatalogMeta() {
   await ensureAdvancedCatalogsSeeded();
-  const [categories, events] = await Promise.all([
+  const [categories, events, cfg] = await Promise.all([
     db.select().from(qaQuizCategories).where(eq(qaQuizCategories.isActive, true)).orderBy(qaQuizCategories.sortOrder),
     db.select().from(qaEvents).where(eq(qaEvents.isActive, true)),
+    getMergedPlatformSettings(),
   ]);
   return {
     categories,
@@ -103,6 +124,7 @@ export async function getQuizArenaCatalogMeta() {
       ...e,
       multiplier: Number(e.multiplier),
     })),
+    nicknameRules: toQuizNicknameRules(cfg),
   };
 }
 
@@ -111,6 +133,9 @@ export async function listQuizzes(params: {
   scope?: string; // all | official | community | mine | favorites
   categoryId?: string;
   subject?: string;
+  language?: string;
+  difficulty?: string;
+  educationLevel?: string;
   search?: string;
   sort?: string; // popular | rating | recent
 }) {
@@ -136,11 +161,11 @@ export async function listQuizzes(params: {
     .innerJoin(profiles, eq(qaQuizzes.creatorId, profiles.id))
     .where(
       scope === 'mine'
-        ? eq(qaQuizzes.creatorId, params.userId)
+        ? and(eq(qaQuizzes.creatorId, params.userId), sql`${qaQuizzes.status} <> 'ARCHIVED'`)
         : and(eq(qaQuizzes.status, 'PUBLISHED'), eq(qaQuizzes.visibility, 'PUBLIC'))
     )
     .orderBy(desc(qaQuizzes.playCount), desc(qaQuizzes.createdAt))
-    .limit(120);
+    .limit(180);
 
   if (scope === 'official') {
     baseQuizzes = baseQuizzes.filter((r) => r.quiz.isOfficial);
@@ -150,12 +175,24 @@ export async function listQuizzes(params: {
     baseQuizzes = baseQuizzes.filter((r) => favSet.has(r.quiz.id));
   }
 
-  if (params.categoryId) {
+  if (params.categoryId && params.categoryId !== 'ALL') {
     baseQuizzes = baseQuizzes.filter((r) => r.quiz.categoryId === params.categoryId);
   }
-  if (params.subject) {
+  if (params.subject && params.subject !== 'ALL') {
     const subjLower = params.subject.toLowerCase();
     baseQuizzes = baseQuizzes.filter((r) => r.quiz.subject.toLowerCase().includes(subjLower));
+  }
+  if (params.language && params.language !== 'ALL') {
+    const langLower = params.language.toLowerCase();
+    baseQuizzes = baseQuizzes.filter((r) => (r.quiz.language || 'es').toLowerCase() === langLower);
+  }
+  if (params.educationLevel && params.educationLevel !== 'ALL') {
+    const lvlLower = params.educationLevel.toLowerCase();
+    baseQuizzes = baseQuizzes.filter(
+      (r) =>
+        (r.quiz.educationLevel || 'ALL').toLowerCase() === 'all' ||
+        (r.quiz.educationLevel || '').toLowerCase() === lvlLower
+    );
   }
   if (params.search) {
     const q = params.search.trim().toLowerCase();
@@ -170,18 +207,26 @@ export async function listQuizzes(params: {
 
   const quizIds = baseQuizzes.map((r) => r.quiz.id);
   const questionCountMap = new Map<string, number>();
+  const difficultySetByQuiz = new Map<string, Set<string>>();
   if (quizIds.length > 0) {
-    const counts = await db
-      .select({ quizId: qaQuestions.quizId, cnt: sql<number>`count(*)` })
+    const qMeta = await db
+      .select({ quizId: qaQuestions.quizId, difficulty: qaQuestions.difficulty })
       .from(qaQuestions)
-      .where(inArray(qaQuestions.quizId, quizIds))
-      .groupBy(qaQuestions.quizId);
-    for (const row of counts) {
-      questionCountMap.set(row.quizId, Number(row.cnt || 0));
+      .where(inArray(qaQuestions.quizId, quizIds));
+    for (const row of qMeta) {
+      questionCountMap.set(row.quizId, (questionCountMap.get(row.quizId) || 0) + 1);
+      if (!difficultySetByQuiz.has(row.quizId)) difficultySetByQuiz.set(row.quizId, new Set());
+      difficultySetByQuiz.get(row.quizId)!.add((row.difficulty || 'MEDIUM').toUpperCase());
     }
   }
 
-  const enriched = baseQuizzes.map((r) => ({
+  let filteredQuizzes = baseQuizzes;
+  if (params.difficulty && ['EASY', 'MEDIUM', 'HARD'].includes(params.difficulty.toUpperCase())) {
+    const diffTarget = params.difficulty.toUpperCase();
+    filteredQuizzes = filteredQuizzes.filter((r) => difficultySetByQuiz.get(r.quiz.id)?.has(diffTarget));
+  }
+
+  const enriched = filteredQuizzes.map((r) => ({
     ...r.quiz,
     creatorName: r.creatorName || 'Estudiante',
     creatorAvatar: r.creatorAvatar,
@@ -269,6 +314,7 @@ export async function saveQuiz(
     categoryId?: string | null;
     subject?: string;
     educationLevel?: string;
+    language?: string;
     coverImageUrl?: string | null;
     visibility?: string;
     status?: string;
@@ -306,10 +352,17 @@ export async function saveQuiz(
   const visibility = ['PUBLIC', 'PRIVATE', 'UNLISTED'].includes(String(payload.visibility || 'PUBLIC'))
     ? String(payload.visibility || 'PUBLIC')
     : 'PUBLIC';
-  const status = ['DRAFT', 'PUBLISHED'].includes(String(payload.status || 'PUBLISHED'))
-    ? String(payload.status || 'PUBLISHED')
-    : 'PUBLISHED';
+  const requestedStatus = String(payload.status || 'PUBLISHED').toUpperCase();
+  const status = isAdmin
+    ? (['DRAFT', 'UNDER_REVIEW', 'PUBLISHED', 'REJECTED', 'ARCHIVED', 'REMOVED'].includes(requestedStatus)
+        ? requestedStatus
+        : 'PUBLISHED')
+    : (['DRAFT', 'UNDER_REVIEW', 'PUBLISHED'].includes(requestedStatus) ? requestedStatus : 'PUBLISHED');
+  const language = ['es', 'ca', 'en'].includes(String(payload.language || 'es').toLowerCase())
+    ? String(payload.language || 'es').toLowerCase()
+    : 'es';
   const defaultTimeSec = Math.min(60, Math.max(8, Number(payload.defaultTimeSec || 20)));
+  const cleanCoverUrl = sanitizeSafeHttpOrAppUrl(payload.coverImageUrl, 500);
 
   const validatedQuestions = rawQuestions.map((q, idx) => {
     const qType = String(q.questionType || 'MULTIPLE_CHOICE').toUpperCase() as QuizQuestionType;
@@ -319,11 +372,14 @@ export async function saveQuiz(
     const prompt = sanitizeText(q.prompt, 360);
     if (!prompt) throw new Error(`Falta el enunciado en la pregunta #${idx + 1}.`);
     const opts = Array.isArray(q.options)
-      ? q.options.slice(0, 8).map((o, oIdx) => ({
-          id: sanitizeText(o.id || `opt_${oIdx + 1}`, 32) || `opt_${oIdx + 1}`,
-          text: sanitizeText(o.text, 180),
-          ...(o.imageUrl ? { imageUrl: String(o.imageUrl).slice(0, 500) } : {}),
-        }))
+      ? q.options.slice(0, 8).map((o, oIdx) => {
+          const cleanOptImg = sanitizeQuizImageSource(o.imageUrl, 500);
+          return {
+            id: sanitizeText(o.id || `opt_${oIdx + 1}`, 32) || `opt_${oIdx + 1}`,
+            text: sanitizeText(o.text, 180),
+            ...(cleanOptImg ? { imageUrl: cleanOptImg } : {}),
+          };
+        })
       : [];
 
     if (qType !== 'SHORT_ANSWER' && opts.length < 2) {
@@ -335,7 +391,7 @@ export async function saveQuiz(
       questionType: qType,
       prompt,
       explanation: sanitizeText(q.explanation || '', 400),
-      imageUrl: q.imageUrl ? String(q.imageUrl).slice(0, 32000) : null,
+      imageUrl: sanitizeQuizImageSource(q.imageUrl, 32000),
       optionsJson: opts,
       correctAnswerJson: q.correctAnswer || {},
       revealMs: Math.min(10000, Math.max(1500, Number(q.revealMs || 3500))),
@@ -366,9 +422,11 @@ export async function saveQuiz(
           categoryId: payload.categoryId || null,
           subject: sanitizeText(payload.subject || 'General', 80) || 'General',
           educationLevel: sanitizeText(payload.educationLevel || 'ALL', 60) || 'ALL',
-          coverImageUrl: payload.coverImageUrl ? String(payload.coverImageUrl).slice(0, 500) : null,
+          language,
+          coverImageUrl: cleanCoverUrl,
           visibility,
           status,
+          ...(status === 'UNDER_REVIEW' || status === 'PUBLISHED' ? { moderationReason: '' } : {}),
           tagsJson: Array.isArray(payload.tags) ? payload.tags.slice(0, 8).map((t) => sanitizeText(t, 32)).filter(Boolean) : [],
           defaultTimeSec,
           powerupsEnabled: payload.powerupsEnabled !== undefined ? Boolean(payload.powerupsEnabled) : true,
@@ -388,7 +446,8 @@ export async function saveQuiz(
           description: sanitizeText(payload.description || '', 500),
           subject: sanitizeText(payload.subject || 'General', 80) || 'General',
           educationLevel: sanitizeText(payload.educationLevel || 'ALL', 60) || 'ALL',
-          coverImageUrl: payload.coverImageUrl ? String(payload.coverImageUrl).slice(0, 500) : null,
+          language,
+          coverImageUrl: cleanCoverUrl,
           isOfficial: isAdmin && Boolean(payload.isOfficial),
           visibility,
           status,
@@ -560,7 +619,7 @@ export async function listPublicRooms() {
 export async function createRoom(
   userId: string,
   opts: {
-    quizId: string;
+    quizId?: string;
     title?: string;
     mode?: string;
     visibility?: string;
@@ -570,11 +629,26 @@ export async function createRoom(
     autoEventsEnabled?: boolean;
     avatarId?: string;
     avatarColor?: string;
+    customNickname?: string;
+    config?: Partial<QuizRoomConfig>;
   }
 ) {
   await ensureAdvancedCatalogsSeeded();
 
-  const [quiz] = await db.select().from(qaQuizzes).where(eq(qaQuizzes.id, opts.quizId)).limit(1);
+  let quiz: typeof qaQuizzes.$inferSelect | undefined;
+  if (opts.quizId && opts.quizId !== 'QUICK') {
+    const [found] = await db.select().from(qaQuizzes).where(eq(qaQuizzes.id, opts.quizId)).limit(1);
+    quiz = found;
+  } else {
+    const [fallback] = await db
+      .select()
+      .from(qaQuizzes)
+      .where(and(eq(qaQuizzes.status, 'PUBLISHED'), eq(qaQuizzes.visibility, 'PUBLIC')))
+      .orderBy(desc(qaQuizzes.isOfficial), desc(qaQuizzes.playCount))
+      .limit(1);
+    quiz = fallback;
+  }
+
   if (!quiz) throw new Error('Quiz seleccionado no encontrado.');
   if (quiz.visibility === 'PRIVATE' && quiz.creatorId !== userId) {
     throw new Error('No puedes crear una sala con un quiz privado de otro usuario.');
@@ -584,7 +658,8 @@ export async function createRoom(
     .select({ value: sql<number>`count(*)` })
     .from(qaQuestions)
     .where(eq(qaQuestions.quizId, quiz.id));
-  if (Number(qCount || 0) === 0) {
+  const totalQCount = Number(qCount || 0);
+  if (totalQCount === 0) {
     throw new Error('Este quiz no tiene preguntas todavía.');
   }
 
@@ -595,6 +670,17 @@ export async function createRoom(
   const maxPlayers = Math.min(12, Math.max(2, Number(opts.maxPlayers || 12)));
   const minPlayers = Math.min(maxPlayers, Math.max(1, Number(opts.minPlayers || 1)));
   const teamMode = mode === 'TEAM_BATTLE';
+  const roomConfig = sanitizeRoomConfig(opts.config as Record<string, unknown>, mode, totalQCount);
+
+  let cleanNickname: string | null = null;
+  if (roomConfig.allowCustomNicknames && opts.customNickname) {
+    const cfg = await getMergedPlatformSettings();
+    const nickResult = validateAndModerateNickname(opts.customNickname, toQuizNicknameRules(cfg), [], userId);
+    if (!nickResult.valid) {
+      throw new Error(nickResult.error || 'Apodo no válido.');
+    }
+    cleanNickname = nickResult.cleaned;
+  }
 
   let code = generateQuizRoomCode();
   for (let attempt = 0; attempt < 5; attempt++) {
@@ -619,12 +705,14 @@ export async function createRoom(
         powerupsEnabled: opts.powerupsEnabled !== undefined ? Boolean(opts.powerupsEnabled) : quiz.powerupsEnabled,
         autoEventsEnabled: opts.autoEventsEnabled !== undefined ? Boolean(opts.autoEventsEnabled) : true,
         teamMode,
+        configJson: roomConfig as unknown as Record<string, unknown>,
       })
       .returning();
 
     await tx.insert(qaRoomPlayers).values({
       roomId: created.id,
       userId,
+      customNickname: cleanNickname,
       teamKey: teamMode ? 'TEAM_A' : 'NONE',
       avatarId: AVATAR_IDS.includes(String(opts.avatarId || '')) ? String(opts.avatarId) : AVATAR_IDS[0],
       avatarColor: String(opts.avatarColor || AVATAR_COLORS[0]).slice(0, 20),
@@ -648,7 +736,7 @@ export async function createRoom(
 
 export async function joinRoom(
   userId: string,
-  params: { roomId?: string; code?: string; avatarId?: string; avatarColor?: string }
+  params: { roomId?: string; code?: string; avatarId?: string; avatarColor?: string; customNickname?: string }
 ) {
   let targetRoomId = params.roomId;
   if (!targetRoomId && params.code) {
@@ -667,18 +755,45 @@ export async function joinRoom(
     }
 
     const currentPlayers = await db
-      .select()
+      .select({
+        player: qaRoomPlayers,
+        displayName: profiles.displayName,
+      })
       .from(qaRoomPlayers)
+      .innerJoin(profiles, eq(qaRoomPlayers.userId, profiles.id))
       .where(eq(qaRoomPlayers.roomId, room.id));
 
-    const existing = currentPlayers.find((p) => p.userId === userId);
+    const existingRow = currentPlayers.find((p) => p.player.userId === userId);
+    const existing = existingRow?.player;
     if (existing?.status === 'KICKED') {
       throw new Error('Fuiste expulsado de esta sala.');
     }
 
-    const activePlayers = currentPlayers.filter((p) => ['ACTIVE', 'DISCONNECTED', 'ELIMINATED'].includes(p.status));
-    if (!existing && activePlayers.length >= room.maxPlayers) {
+    const activeRows = currentPlayers.filter((p) =>
+      ['ACTIVE', 'DISCONNECTED', 'ELIMINATED'].includes(p.player.status)
+    );
+    if (!existing && activeRows.length >= room.maxPlayers) {
       throw new Error('La sala está llena.');
+    }
+
+    const roomConfig = sanitizeRoomConfig(room.configJson, room.mode);
+    let customNickToSet: string | null | undefined = undefined;
+    if (roomConfig.allowCustomNicknames && params.customNickname !== undefined && room.status === 'LOBBY') {
+      const cfg = await getMergedPlatformSettings();
+      const check = validateAndModerateNickname(
+        params.customNickname,
+        toQuizNicknameRules(cfg),
+        activeRows.map((r) => ({
+          userId: r.player.userId,
+          accountDisplayName: r.displayName || 'Estudiante',
+          customNickname: r.player.customNickname,
+        })),
+        userId
+      );
+      if (!check.valid) {
+        throw new Error(check.error || 'Apodo no válido.');
+      }
+      customNickToSet = check.cleaned;
     }
 
     if (existing) {
@@ -689,17 +804,19 @@ export async function joinRoom(
           lastSeenAt: new Date(),
           ...(params.avatarId ? { avatarId: String(params.avatarId).slice(0, 24) } : {}),
           ...(params.avatarColor ? { avatarColor: String(params.avatarColor).slice(0, 20) } : {}),
+          ...(customNickToSet !== undefined ? { customNickname: customNickToSet } : {}),
         })
         .where(eq(qaRoomPlayers.id, existing.id));
     } else {
-      const teamACount = activePlayers.filter((p) => p.teamKey === 'TEAM_A').length;
-      const teamBCount = activePlayers.filter((p) => p.teamKey === 'TEAM_B').length;
+      const teamACount = activeRows.filter((p) => p.player.teamKey === 'TEAM_A').length;
+      const teamBCount = activeRows.filter((p) => p.player.teamKey === 'TEAM_B').length;
       const assignedTeam = room.teamMode ? (teamACount <= teamBCount ? 'TEAM_A' : 'TEAM_B') : 'NONE';
-      const idx = activePlayers.length;
+      const idx = activeRows.length;
 
       await db.insert(qaRoomPlayers).values({
         roomId: room.id,
         userId,
+        customNickname: customNickToSet ?? null,
         teamKey: assignedTeam,
         avatarId: AVATAR_IDS.includes(String(params.avatarId || ''))
           ? String(params.avatarId)
@@ -711,16 +828,71 @@ export async function joinRoom(
       });
 
       const [prof] = await db.select({ displayName: profiles.displayName }).from(profiles).where(eq(profiles.id, userId)).limit(1);
+      const joinLabel = (roomConfig.allowCustomNicknames && customNickToSet) || prof?.displayName || 'Un jugador';
       await db.insert(qaChatMessages).values({
         roomId: room.id,
         userId,
-        body: `${prof?.displayName || 'Un jugador'} se unió a la sala.`,
+        body: `${joinLabel} se unió a la sala.`,
         isSystem: true,
       });
     }
 
     await broadcastRoomUpdate(room.id);
     return buildRoomSnapshot(room.id, userId);
+  });
+}
+
+export async function updatePlayerNickname(userId: string, roomId: string, rawNickname: unknown) {
+  return withRoomLock(roomId, async () => {
+    const [room] = await db.select().from(qaRooms).where(eq(qaRooms.id, roomId)).limit(1);
+    if (!room) throw new Error('Sala no encontrada.');
+    if (room.status !== 'LOBBY') {
+      throw new Error('Solo puedes cambiar tu apodo antes de que comience la partida.');
+    }
+    const roomConfig = sanitizeRoomConfig(room.configJson, room.mode);
+    if (!roomConfig.allowCustomNicknames) {
+      throw new Error('El anfitrión no ha habilitado apodos personalizados en esta sala.');
+    }
+
+    const playerRows = await db
+      .select({
+        player: qaRoomPlayers,
+        displayName: profiles.displayName,
+      })
+      .from(qaRoomPlayers)
+      .innerJoin(profiles, eq(qaRoomPlayers.userId, profiles.id))
+      .where(
+        and(
+          eq(qaRoomPlayers.roomId, roomId),
+          inArray(qaRoomPlayers.status, ['ACTIVE', 'DISCONNECTED', 'ELIMINATED'])
+        )
+      );
+
+    const me = playerRows.find((r) => r.player.userId === userId);
+    if (!me) throw new Error('No perteneces a esta sala.');
+
+    const cfg = await getMergedPlatformSettings();
+    const check = validateAndModerateNickname(
+      rawNickname,
+      toQuizNicknameRules(cfg),
+      playerRows.map((r) => ({
+        userId: r.player.userId,
+        accountDisplayName: r.displayName || 'Estudiante',
+        customNickname: r.player.customNickname,
+      })),
+      userId
+    );
+    if (!check.valid) {
+      throw new Error(check.error || 'Apodo no válido.');
+    }
+
+    await db
+      .update(qaRoomPlayers)
+      .set({ customNickname: check.cleaned, lastSeenAt: new Date() })
+      .where(eq(qaRoomPlayers.id, me.player.id));
+
+    await broadcastRoomUpdate(roomId);
+    return buildRoomSnapshot(roomId, userId);
   });
 }
 
@@ -840,6 +1012,13 @@ export async function updateRoomSettings(
     powerupsEnabled?: boolean;
     autoEventsEnabled?: boolean;
     maxPlayers?: number;
+    questionCountLimit?: number | null;
+    questionDurationSec?: number | null;
+    leaderboardDurationSec?: number;
+    allowCustomNicknames?: boolean;
+    allowAnswerChange?: boolean;
+    questionOrder?: 'ORIGINAL' | 'SHUFFLED';
+    config?: Partial<QuizRoomConfig>;
   }
 ) {
   return withRoomLock(roomId, async () => {
@@ -853,6 +1032,26 @@ export async function updateRoomSettings(
         : (room.mode as QuizArenaMode);
     const nextTeamMode = nextMode === 'TEAM_BATTLE';
 
+    const [{ value: totalQ }] = await db
+      .select({ value: sql<number>`count(*)` })
+      .from(qaQuestions)
+      .where(eq(qaQuestions.quizId, room.quizId));
+
+    const prevConfig = sanitizeRoomConfig(room.configJson, room.mode, Number(totalQ || 0));
+    const mergedRawConfig: Record<string, unknown> = {
+      ...prevConfig,
+      ...(settings.config || {}),
+      ...(settings.questionCountLimit !== undefined ? { questionCountLimit: settings.questionCountLimit } : {}),
+      ...(settings.questionDurationSec !== undefined ? { questionDurationSec: settings.questionDurationSec } : {}),
+      ...(settings.leaderboardDurationSec !== undefined
+        ? { leaderboardDurationSec: settings.leaderboardDurationSec }
+        : {}),
+      ...(settings.allowCustomNicknames !== undefined ? { allowCustomNicknames: settings.allowCustomNicknames } : {}),
+      ...(settings.allowAnswerChange !== undefined ? { allowAnswerChange: settings.allowAnswerChange } : {}),
+      ...(settings.questionOrder !== undefined ? { questionOrder: settings.questionOrder } : {}),
+    };
+    const nextConfig = sanitizeRoomConfig(mergedRawConfig, nextMode, Number(totalQ || 0));
+
     await db
       .update(qaRooms)
       .set({
@@ -864,9 +1063,14 @@ export async function updateRoomSettings(
         autoEventsEnabled:
           settings.autoEventsEnabled !== undefined ? Boolean(settings.autoEventsEnabled) : room.autoEventsEnabled,
         maxPlayers: settings.maxPlayers ? Math.min(12, Math.max(2, Number(settings.maxPlayers))) : room.maxPlayers,
+        configJson: nextConfig as unknown as Record<string, unknown>,
         updatedAt: new Date(),
       })
       .where(eq(qaRooms.id, roomId));
+
+    if (prevConfig.allowCustomNicknames && !nextConfig.allowCustomNicknames) {
+      await db.update(qaRoomPlayers).set({ customNickname: null }).where(eq(qaRoomPlayers.roomId, roomId));
+    }
 
     if (nextTeamMode && !room.teamMode) {
       const players = await db
@@ -891,6 +1095,7 @@ export async function updateRoomSettings(
 export async function sendRoomChat(userId: string, roomId: string, body: string) {
   const clean = sanitizeText(body, 260);
   if (!clean) throw new Error('El mensaje está vacío.');
+  const [room] = await db.select().from(qaRooms).where(eq(qaRooms.id, roomId)).limit(1);
   const [member] = await db
     .select()
     .from(qaRoomPlayers)
@@ -906,6 +1111,9 @@ export async function sendRoomChat(userId: string, roomId: string, body: string)
     .returning();
 
   const [prof] = await db.select({ displayName: profiles.displayName }).from(profiles).where(eq(profiles.id, userId)).limit(1);
+  const roomConfig = sanitizeRoomConfig(room?.configJson, room?.mode);
+  const effectiveName =
+    (roomConfig.allowCustomNicknames && member.customNickname?.trim()) || prof?.displayName || 'Estudiante';
 
   broadcastToRoom(`quiz-arena:${roomId}`, {
     type: 'quiz_arena:chat',
@@ -914,7 +1122,7 @@ export async function sendRoomChat(userId: string, roomId: string, body: string)
       message: {
         id: created.id,
         userId,
-        displayName: prof?.displayName || 'Estudiante',
+        displayName: effectiveName,
         body: created.body,
         isSystem: false,
         createdAt: created.createdAt.toISOString(),
@@ -951,12 +1159,15 @@ export async function startMatch(hostId: string, roomId: string) {
       return buildRoomSnapshot(roomId, hostId);
     }
 
-    const questions = await db
+    const allQuestions = await db
       .select()
       .from(qaQuestions)
       .where(eq(qaQuestions.quizId, room.quizId))
       .orderBy(qaQuestions.position);
-    if (questions.length === 0) throw new Error('El quiz no tiene preguntas.');
+    if (allQuestions.length === 0) throw new Error('El quiz no tiene preguntas.');
+
+    const roomConfig = sanitizeRoomConfig(room.configJson, room.mode, allQuestions.length);
+    const questions = selectOrderedQuestions(allQuestions, roomConfig);
 
     const players = await db
       .select()
@@ -966,7 +1177,7 @@ export async function startMatch(hostId: string, roomId: string) {
       throw new Error(`Se necesitan al menos ${room.minPlayers} jugador(es) para comenzar.`);
     }
 
-    // Reset player match metrics cleanly
+    // Reset player match metrics cleanly (preserve customNickname & avatar choice)
     for (let i = 0; i < players.length; i++) {
       const p = players[i];
       await db
@@ -1016,6 +1227,10 @@ export async function startMatch(hostId: string, roomId: string) {
         teamsScoreJson: { TEAM_A: 0, TEAM_B: 0 },
         stateJson: {
           questionIds: questions.map((q) => q.id),
+          config: roomConfig,
+          prevRanks: {},
+          roundResults: {},
+          roundPoints: {},
           eliminatedInRound: [],
         },
       })
@@ -1057,7 +1272,7 @@ export async function submitMatchAnswer(
     if (!room || !room.currentMatchId) throw new Error('No hay una partida activa.');
 
     const [match] = await db.select().from(qaMatches).where(eq(qaMatches.id, room.currentMatchId)).limit(1);
-    if (!match || match.status !== 'ACTIVE' || match.phase !== 'QUESTION') {
+    if (!match || match.status !== 'ACTIVE' || match.phase !== 'ANSWERING') {
       throw new Error('No se aceptan respuestas en esta fase.');
     }
     if (match.roundIndex !== roundIndex) {
@@ -1065,7 +1280,7 @@ export async function submitMatchAnswer(
     }
 
     const now = new Date();
-    if (now.getTime() > new Date(match.phaseEndsAt).getTime() + 900) {
+    if (now.getTime() > new Date(match.phaseEndsAt).getTime() + 750) {
       throw new Error('Tiempo agotado para esta pregunta.');
     }
 
@@ -1077,6 +1292,13 @@ export async function submitMatchAnswer(
     if (!player || player.status === 'ELIMINATED' || player.status === 'LEFT' || player.status === 'KICKED') {
       throw new Error('No puedes responder en esta ronda.');
     }
+
+    const matchState = (match.stateJson || {}) as Record<string, unknown>;
+    const roomConfig = sanitizeRoomConfig(
+      (matchState.config as Record<string, unknown>) || room.configJson,
+      room.mode,
+      match.totalRounds
+    );
 
     const [existingAns] = await db
       .select()
@@ -1090,74 +1312,54 @@ export async function submitMatchAnswer(
       )
       .limit(1);
 
-    const usedSecondChanceAvailable = Boolean((player.powerupsUsedJson as Record<string, number>)?.SECOND_CHANCE_ARMED);
-    if (existingAns) {
-      if (existingAns.isCorrect || !useSecondChance || !usedSecondChanceAvailable) {
-        throw new Error('Ya enviaste tu respuesta para esta ronda.');
-      }
+    const usedPowerups = (player.powerupsUsedJson || {}) as Record<string, number>;
+    const secondChanceArmed = Boolean(usedPowerups.SECOND_CHANCE_ARMED);
+    const canModifyExisting = Boolean(existingAns && (roomConfig.allowAnswerChange || secondChanceArmed));
+
+    if (existingAns && !canModifyExisting) {
+      throw new Error('Ya enviaste tu respuesta para esta ronda.');
     }
 
-    const qIds = Array.isArray((match.stateJson as Record<string, unknown>)?.questionIds)
-      ? ((match.stateJson as Record<string, unknown>).questionIds as string[])
-      : [];
+    const qIds = Array.isArray(matchState.questionIds) ? (matchState.questionIds as string[]) : [];
     const currentQId = qIds[roundIndex];
     const [question] = await db.select().from(qaQuestions).where(eq(qaQuestions.id, currentQId)).limit(1);
     if (!question) throw new Error('Pregunta no encontrada.');
 
-    const isCorrect = validateQuestionAnswer(
-      question.questionType,
-      question.correctAnswerJson,
-      answerPayload
-    );
-
-    const effectiveMode = getEffectiveModeForRound(match.mode, roundIndex);
-    const activeEventRow = match.activeEventKey
-      ? (await db.select().from(qaEvents).where(eq(qaEvents.key, match.activeEventKey)).limit(1))[0]
-      : null;
-
-    const eventMult = activeEventRow ? Number(activeEventRow.multiplier || 1) : 1;
-    const effectiveTimeSec =
-      match.activeEventKey === 'SPEED_ROUND' ? 10 : question.timeLimitSec || 20;
     const responseMs = Math.max(150, now.getTime() - new Date(match.phaseStartedAt).getTime());
 
-    // If wrong AND player has SECOND_CHANCE powerup armed (unused), let them retry without final penalty yet!
-    if (!isCorrect && usedSecondChanceAvailable && !existingAns) {
-      const nextUsed = { ...(player.powerupsUsedJson || {}), SECOND_CHANCE_ARMED: 0 };
+    // STRICT INVARIANT: Do NOT grade correctness, award points, or reveal answers until ANSWERING timer expires!
+    let powerupTag: string | null = existingAns?.powerupUsed ?? null;
+    if (existingAns && !roomConfig.allowAnswerChange && secondChanceArmed) {
+      powerupTag = 'SECOND_CHANCE';
       await db
         .update(qaRoomPlayers)
-        .set({ powerupsUsedJson: nextUsed })
+        .set({
+          powerupsUsedJson: { ...usedPowerups, SECOND_CHANCE_ARMED: 0 },
+          lastSeenAt: now,
+        })
         .where(eq(qaRoomPlayers.id, player.id));
-      return {
-        retryAllowed: true,
-        isCorrect: false,
-        message: 'Segunda Oportunidad activada: ¡inténtalo de nuevo antes de que termine el tiempo!',
-        snapshot: await buildRoomSnapshot(roomId, userId),
-      };
+    } else if (!existingAns) {
+      await db
+        .update(qaRoomPlayers)
+        .set({
+          answeredCount: player.answeredCount + 1,
+          lastSeenAt: now,
+        })
+        .where(eq(qaRoomPlayers.id, player.id));
     }
-
-    const scoreOut = calculateQuizScore({
-      isCorrect,
-      pointsBase: question.pointsBase,
-      timeLimitSec: effectiveTimeSec,
-      responseMs,
-      currentStreak: player.streak,
-      eventMultiplier: eventMult,
-      eventKey: match.activeEventKey,
-      shieldActive: player.shieldActive,
-    });
 
     if (existingAns) {
       await db
         .update(qaPlayerAnswers)
         .set({
           answerJson: answerPayload,
-          isCorrect,
-          pointsAwarded: scoreOut.pointsAwarded,
-          speedBonus: scoreOut.speedBonus,
-          streakBonus: scoreOut.streakBonus,
-          eventMultiplier: String(eventMult.toFixed(2)),
+          isCorrect: false,
+          pointsAwarded: 0,
+          speedBonus: 0,
+          streakBonus: 0,
+          eventMultiplier: '1.00',
           responseMs,
-          powerupUsed: 'SECOND_CHANCE',
+          powerupUsed: useSecondChance || powerupTag === 'SECOND_CHANCE' ? 'SECOND_CHANCE' : powerupTag,
         })
         .where(eq(qaPlayerAnswers.id, existingAns.id));
     } else {
@@ -1167,78 +1369,40 @@ export async function submitMatchAnswer(
         questionId: question.id,
         userId,
         answerJson: answerPayload,
-        isCorrect,
-        pointsAwarded: scoreOut.pointsAwarded,
-        speedBonus: scoreOut.speedBonus,
-        streakBonus: scoreOut.streakBonus,
-        eventMultiplier: String(eventMult.toFixed(2)),
+        isCorrect: false,
+        pointsAwarded: 0,
+        speedBonus: 0,
+        streakBonus: 0,
+        eventMultiplier: '1.00',
         responseMs,
       });
     }
 
-    let nextLives = player.lives;
-    let nextStatus = player.status;
-    if (!isCorrect && !scoreOut.usedShield && (effectiveMode === 'SURVIVAL_QUIZ')) {
-      nextLives = Math.max(0, player.lives - 1);
-      if (nextLives <= 0) {
-        nextStatus = 'ELIMINATED';
-      }
-    }
+    const [activeNonElim, roundAnswers] = await Promise.all([
+      db
+        .select({ userId: qaRoomPlayers.userId })
+        .from(qaRoomPlayers)
+        .where(and(eq(qaRoomPlayers.roomId, roomId), eq(qaRoomPlayers.status, 'ACTIVE'))),
+      db
+        .select({ userId: qaPlayerAnswers.userId })
+        .from(qaPlayerAnswers)
+        .where(and(eq(qaPlayerAnswers.matchId, match.id), eq(qaPlayerAnswers.roundIndex, roundIndex))),
+    ]);
 
-    const progressStep = Math.max(10, Math.round(100 / Math.max(1, match.totalRounds)));
-    const nextRaceProgress = isCorrect
-      ? Math.min(100, player.raceProgress + progressStep + (scoreOut.speedBonus >= 280 ? 4 : 0))
-      : player.raceProgress;
-
-    await db
-      .update(qaRoomPlayers)
-      .set({
-        score: player.score + scoreOut.pointsAwarded,
-        streak: scoreOut.nextStreak,
-        maxStreak: Math.max(player.maxStreak, scoreOut.nextStreak),
-        correctCount: player.correctCount + (isCorrect ? 1 : 0),
-        answeredCount: player.answeredCount + (existingAns ? 0 : 1),
-        raceProgress: nextRaceProgress,
-        lives: nextLives,
-        status: nextStatus,
-        shieldActive: scoreOut.usedShield ? false : player.shieldActive,
-        lastSeenAt: now,
-      })
-      .where(eq(qaRoomPlayers.id, player.id));
-
-    if (room.teamMode && isCorrect && (player.teamKey === 'TEAM_A' || player.teamKey === 'TEAM_B')) {
-      const curTeams = match.teamsScoreJson || { TEAM_A: 0, TEAM_B: 0 };
-      const updatedTeams = {
-        ...curTeams,
-        [player.teamKey]: (curTeams[player.teamKey] || 0) + scoreOut.pointsAwarded,
-      };
-      await db.update(qaMatches).set({ teamsScoreJson: updatedTeams }).where(eq(qaMatches.id, match.id));
-    }
-
-    // Check if all active non-eliminated players have submitted
-    const activeNonElim = await db
-      .select({ userId: qaRoomPlayers.userId })
-      .from(qaRoomPlayers)
-      .where(and(eq(qaRoomPlayers.roomId, roomId), eq(qaRoomPlayers.status, 'ACTIVE')));
-    const roundAnswers = await db
-      .select({ userId: qaPlayerAnswers.userId })
-      .from(qaPlayerAnswers)
-      .where(and(eq(qaPlayerAnswers.matchId, match.id), eq(qaPlayerAnswers.roundIndex, roundIndex)));
-    const answeredSet = new Set(roundAnswers.map((a) => a.userId));
-
-    if (activeNonElim.length > 0 && activeNonElim.every((p) => answeredSet.has(p.userId))) {
-      await transitionQuestionToRevealInLock(room.id, match.id);
-    } else {
-      await broadcastRoomUpdate(room.id);
-    }
+    // Never skip timer or reveal early even if 100% of players have answered!
+    await broadcastRoomUpdate(room.id);
 
     return {
+      accepted: true,
       retryAllowed: false,
-      isCorrect,
-      pointsAwarded: scoreOut.pointsAwarded,
-      speedBonus: scoreOut.speedBonus,
-      streakBonus: scoreOut.streakBonus,
-      usedShield: scoreOut.usedShield,
+      answerUpdated: Boolean(existingAns),
+      answeredCount: roundAnswers.length,
+      totalActivePlayers: activeNonElim.length,
+      message: 'Respuesta registrada — esperando fin del tiempo',
+      isCorrect: null,
+      pointsAwarded: 0,
+      speedBonus: 0,
+      streakBonus: 0,
       snapshot: await buildRoomSnapshot(roomId, userId),
     };
   });
@@ -1255,8 +1419,8 @@ export async function activatePowerup(
     if (!room.powerupsEnabled) throw new Error('Los power-ups están desactivados en esta sala.');
 
     const [match] = await db.select().from(qaMatches).where(eq(qaMatches.id, room.currentMatchId)).limit(1);
-    if (!match || match.status !== 'ACTIVE' || match.phase !== 'QUESTION') {
-      throw new Error('Solo puedes usar power-ups durante una pregunta activa.');
+    if (!match || match.status !== 'ACTIVE' || match.phase !== 'ANSWERING') {
+      throw new Error('Solo puedes usar power-ups mientras se responde la pregunta.');
     }
 
     const [player] = await db
@@ -1335,55 +1499,280 @@ export async function triggerManualEvent(hostId: string, roomId: string, eventKe
   });
 }
 
-async function transitionQuestionToRevealInLock(roomId: string, matchId: string) {
+async function transitionCountdownToIntroInLock(roomId: string, matchId: string) {
   const [match] = await db.select().from(qaMatches).where(eq(qaMatches.id, matchId)).limit(1);
-  if (!match || match.phase !== 'QUESTION') return;
-
+  if (!match || match.phase !== 'COUNTDOWN') return;
   const now = new Date();
-  const revealEnds = new Date(now.getTime() + 4500);
+  await db
+    .update(qaMatches)
+    .set({
+      phase: 'QUESTION_INTRO',
+      phaseStartedAt: now,
+      phaseEndsAt: new Date(now.getTime() + 1800),
+    })
+    .where(eq(qaMatches.id, matchId));
+  await broadcastRoomUpdate(roomId);
+}
 
-  // Team challenge bonus if all active members of a team answered right
+async function transitionIntroToAnsweringInLock(roomId: string, matchId: string) {
+  const [match] = await db.select().from(qaMatches).where(eq(qaMatches.id, matchId)).limit(1);
+  if (!match || match.phase !== 'QUESTION_INTRO') return;
+
   const [room] = await db.select().from(qaRooms).where(eq(qaRooms.id, roomId)).limit(1);
-  if (room?.teamMode && match.activeEventKey === 'TEAM_CHALLENGE') {
-    const players = await db
-      .select()
-      .from(qaRoomPlayers)
-      .where(and(eq(qaRoomPlayers.roomId, roomId), eq(qaRoomPlayers.status, 'ACTIVE')));
-    const answers = await db
-      .select()
-      .from(qaPlayerAnswers)
-      .where(and(eq(qaPlayerAnswers.matchId, matchId), eq(qaPlayerAnswers.roundIndex, match.roundIndex)));
-    const ansMap = new Map(answers.map((a) => [a.userId, a.isCorrect]));
-    const curTeams = { ...(match.teamsScoreJson || { TEAM_A: 0, TEAM_B: 0 }) };
-    for (const tk of ['TEAM_A', 'TEAM_B'] as const) {
-      const members = players.filter((p) => p.teamKey === tk);
-      if (members.length > 0 && members.every((m) => ansMap.get(m.userId) === true)) {
-        curTeams[tk] += 500;
-      }
-    }
-    await db.update(qaMatches).set({ teamsScoreJson: curTeams }).where(eq(qaMatches.id, matchId));
-  }
+  const state = (match.stateJson || {}) as Record<string, unknown>;
+  const qIds = Array.isArray(state.questionIds) ? (state.questionIds as string[]) : [];
+  const qId = qIds[match.roundIndex];
+  const [q] = qId ? await db.select().from(qaQuestions).where(eq(qaQuestions.id, qId)).limit(1) : [];
 
+  const roomConfig = sanitizeRoomConfig(
+    (state.config as Record<string, unknown>) || room?.configJson,
+    match.mode,
+    match.totalRounds
+  );
+  const limitSec =
+    match.activeEventKey === 'SPEED_ROUND'
+      ? 10
+      : roomConfig.questionDurationSec || q?.timeLimitSec || 20;
+
+  const started = new Date();
   await db
     .update(qaMatchRounds)
-    .set({ endedAt: now })
+    .set({ startedAt: started })
     .where(and(eq(qaMatchRounds.matchId, matchId), eq(qaMatchRounds.roundIndex, match.roundIndex)));
 
   await db
     .update(qaMatches)
     .set({
-      phase: 'REVEAL',
-      phaseStartedAt: now,
-      phaseEndsAt: revealEnds,
+      phase: 'ANSWERING',
+      phaseStartedAt: started,
+      phaseEndsAt: new Date(started.getTime() + limitSec * 1000),
     })
     .where(eq(qaMatches.id, matchId));
 
   await broadcastRoomUpdate(roomId);
 }
 
-async function advanceFromRevealInLock(roomId: string, matchId: string) {
+async function transitionAnsweringToLockedInLock(roomId: string, matchId: string) {
   const [match] = await db.select().from(qaMatches).where(eq(qaMatches.id, matchId)).limit(1);
-  if (!match || match.phase !== 'REVEAL') return;
+  if (!match || match.phase !== 'ANSWERING') return;
+
+  const [room] = await db.select().from(qaRooms).where(eq(qaRooms.id, roomId)).limit(1);
+  const state = (match.stateJson || {}) as Record<string, unknown>;
+  const roomConfig = sanitizeRoomConfig(
+    (state.config as Record<string, unknown>) || room?.configJson,
+    match.mode,
+    match.totalRounds
+  );
+  const qIds = Array.isArray(state.questionIds) ? (state.questionIds as string[]) : [];
+  const curQId = qIds[match.roundIndex];
+  const [question] = curQId ? await db.select().from(qaQuestions).where(eq(qaQuestions.id, curQId)).limit(1) : [];
+
+  const players = await db
+    .select()
+    .from(qaRoomPlayers)
+    .where(and(eq(qaRoomPlayers.roomId, roomId), inArray(qaRoomPlayers.status, ['ACTIVE', 'DISCONNECTED', 'ELIMINATED'])));
+
+  const roundAnswers = await db
+    .select()
+    .from(qaPlayerAnswers)
+    .where(and(eq(qaPlayerAnswers.matchId, matchId), eq(qaPlayerAnswers.roundIndex, match.roundIndex)));
+
+  const activeEventRow = match.activeEventKey
+    ? (await db.select().from(qaEvents).where(eq(qaEvents.key, match.activeEventKey)).limit(1))[0]
+    : null;
+  const eventMult = activeEventRow ? Number(activeEventRow.multiplier || 1) : 1;
+  const effectiveMode = getEffectiveModeForRound(match.mode, match.roundIndex);
+  const effectiveTimeSec =
+    match.activeEventKey === 'SPEED_ROUND'
+      ? 10
+      : roomConfig.questionDurationSec || question?.timeLimitSec || 20;
+
+  const playerMap = new Map(players.map((p) => [p.userId, p]));
+  const answerByUser = new Map(roundAnswers.map((a) => [a.userId, a]));
+  const curTeams = { ...(match.teamsScoreJson || { TEAM_A: 0, TEAM_B: 0 }) };
+  const roundPointsByUser: Record<string, number> = {};
+  const gradedAnswersForStats: Array<{ userId: string; answerJson: Record<string, unknown>; isCorrect: boolean }> = [];
+  const now = new Date();
+
+  if (question) {
+    for (const ans of roundAnswers) {
+      const player = playerMap.get(ans.userId);
+      if (!player) continue;
+
+      const isCorrect = validateQuestionAnswer(
+        question.questionType,
+        question.correctAnswerJson,
+        ans.answerJson
+      );
+      const scoreOut = calculateQuizScore({
+        isCorrect,
+        pointsBase: question.pointsBase,
+        timeLimitSec: effectiveTimeSec,
+        responseMs: ans.responseMs,
+        currentStreak: player.streak,
+        eventMultiplier: eventMult,
+        eventKey: match.activeEventKey,
+        shieldActive: player.shieldActive,
+      });
+
+      roundPointsByUser[ans.userId] = scoreOut.pointsAwarded;
+      gradedAnswersForStats.push({
+        userId: ans.userId,
+        answerJson: ans.answerJson,
+        isCorrect,
+      });
+
+      await db
+        .update(qaPlayerAnswers)
+        .set({
+          isCorrect,
+          pointsAwarded: scoreOut.pointsAwarded,
+          speedBonus: scoreOut.speedBonus,
+          streakBonus: scoreOut.streakBonus,
+          eventMultiplier: String(eventMult.toFixed(2)),
+        })
+        .where(eq(qaPlayerAnswers.id, ans.id));
+
+      let nextLives = player.lives;
+      let nextStatus = player.status;
+      if (!isCorrect && !scoreOut.usedShield && effectiveMode === 'SURVIVAL_QUIZ') {
+        nextLives = Math.max(0, player.lives - 1);
+        if (nextLives <= 0) {
+          nextStatus = 'ELIMINATED';
+        }
+      }
+
+      const progressStep = Math.max(10, Math.round(100 / Math.max(1, match.totalRounds)));
+      const nextRaceProgress = isCorrect
+        ? Math.min(100, player.raceProgress + progressStep + (scoreOut.speedBonus >= 280 ? 4 : 0))
+        : player.raceProgress;
+
+      await db
+        .update(qaRoomPlayers)
+        .set({
+          score: player.score + scoreOut.pointsAwarded,
+          streak: scoreOut.nextStreak,
+          maxStreak: Math.max(player.maxStreak, scoreOut.nextStreak),
+          correctCount: player.correctCount + (isCorrect ? 1 : 0),
+          raceProgress: nextRaceProgress,
+          lives: nextLives,
+          status: nextStatus,
+          shieldActive: scoreOut.usedShield ? false : player.shieldActive,
+        })
+        .where(eq(qaRoomPlayers.id, player.id));
+
+      if (room?.teamMode && isCorrect && (player.teamKey === 'TEAM_A' || player.teamKey === 'TEAM_B')) {
+        curTeams[player.teamKey] = (curTeams[player.teamKey] || 0) + scoreOut.pointsAwarded;
+      }
+    }
+
+    // Handle active players who did NOT submit an answer before timer expiration
+    for (const player of players) {
+      if (player.status !== 'ACTIVE' && player.status !== 'DISCONNECTED') continue;
+      if (answerByUser.has(player.userId)) continue;
+
+      roundPointsByUser[player.userId] = 0;
+      if (player.shieldActive) {
+        await db.update(qaRoomPlayers).set({ shieldActive: false }).where(eq(qaRoomPlayers.id, player.id));
+      } else {
+        let nextLives = player.lives;
+        let nextStatus = player.status;
+        if (effectiveMode === 'SURVIVAL_QUIZ') {
+          nextLives = Math.max(0, player.lives - 1);
+          if (nextLives <= 0) nextStatus = 'ELIMINATED';
+        }
+        await db
+          .update(qaRoomPlayers)
+          .set({ streak: 0, lives: nextLives, status: nextStatus })
+          .where(eq(qaRoomPlayers.id, player.id));
+      }
+    }
+
+    // Team Challenge bonus if every active member answered right
+    if (room?.teamMode && match.activeEventKey === 'TEAM_CHALLENGE') {
+      const gradedMap = new Map(gradedAnswersForStats.map((g) => [g.userId, g.isCorrect]));
+      for (const tk of ['TEAM_A', 'TEAM_B'] as const) {
+        const members = players.filter((p) => p.teamKey === tk && p.status === 'ACTIVE');
+        if (members.length > 0 && members.every((m) => gradedMap.get(m.userId) === true)) {
+          curTeams[tk] += 500;
+        }
+      }
+    }
+  }
+
+  const totalEligiblePlayers = players.filter((p) => p.status === 'ACTIVE' || p.status === 'DISCONNECTED').length;
+  const questionResults: QuizQuestionResultsSummary | null = question
+    ? buildQuestionDistributionStats({
+        roundIndex: match.roundIndex,
+        questionType: question.questionType,
+        options: Array.isArray(question.optionsJson) ? question.optionsJson : [],
+        correctAnswer: question.correctAnswerJson || {},
+        answers: gradedAnswersForStats,
+        totalEligiblePlayers,
+      })
+    : null;
+
+  const prevRoundResults = (state.roundResults as Record<string, QuizQuestionResultsSummary>) || {};
+  const prevRoundPoints = (state.roundPoints as Record<string, Record<string, number>>) || {};
+
+  await db
+    .update(qaMatchRounds)
+    .set({ endedAt: now, statsJson: (questionResults || {}) as unknown as Record<string, unknown> })
+    .where(and(eq(qaMatchRounds.matchId, matchId), eq(qaMatchRounds.roundIndex, match.roundIndex)));
+
+  await db
+    .update(qaMatches)
+    .set({
+      phase: 'ANSWER_LOCKED',
+      phaseStartedAt: now,
+      phaseEndsAt: new Date(now.getTime() + 1000),
+      teamsScoreJson: curTeams,
+      stateJson: {
+        ...state,
+        roundResults: questionResults
+          ? { ...prevRoundResults, [String(match.roundIndex)]: questionResults }
+          : prevRoundResults,
+        roundPoints: { ...prevRoundPoints, [String(match.roundIndex)]: roundPointsByUser },
+      },
+    })
+    .where(eq(qaMatches.id, matchId));
+
+  await broadcastRoomUpdate(roomId);
+}
+
+async function transitionLockedToRevealInLock(roomId: string, matchId: string) {
+  const [match] = await db.select().from(qaMatches).where(eq(qaMatches.id, matchId)).limit(1);
+  if (!match || match.phase !== 'ANSWER_LOCKED') return;
+  const now = new Date();
+  await db
+    .update(qaMatches)
+    .set({
+      phase: 'ANSWER_REVEAL',
+      phaseStartedAt: now,
+      phaseEndsAt: new Date(now.getTime() + 2800),
+    })
+    .where(eq(qaMatches.id, matchId));
+  await broadcastRoomUpdate(roomId);
+}
+
+async function transitionRevealToResultsInLock(roomId: string, matchId: string) {
+  const [match] = await db.select().from(qaMatches).where(eq(qaMatches.id, matchId)).limit(1);
+  if (!match || match.phase !== 'ANSWER_REVEAL') return;
+  const now = new Date();
+  await db
+    .update(qaMatches)
+    .set({
+      phase: 'QUESTION_RESULTS',
+      phaseStartedAt: now,
+      phaseEndsAt: new Date(now.getTime() + 3200),
+    })
+    .where(eq(qaMatches.id, matchId));
+  await broadcastRoomUpdate(roomId);
+}
+
+async function advanceFromResultsInLock(roomId: string, matchId: string) {
+  const [match] = await db.select().from(qaMatches).where(eq(qaMatches.id, matchId)).limit(1);
+  if (!match || match.phase !== 'QUESTION_RESULTS') return;
 
   const [room] = await db.select().from(qaRooms).where(eq(qaRooms.id, roomId)).limit(1);
   if (!room) return;
@@ -1392,18 +1781,64 @@ async function advanceFromRevealInLock(roomId: string, matchId: string) {
   const activeSurvivors = players.filter((p) => p.status === 'ACTIVE');
   const nextRound = match.roundIndex + 1;
   const shouldEndSurvival =
-    match.mode === 'SURVIVAL_QUIZ' && players.filter((p) => ['ACTIVE', 'ELIMINATED'].includes(p.status)).length > 1 && activeSurvivors.length <= 1;
+    match.mode === 'SURVIVAL_QUIZ' &&
+    players.filter((p) => ['ACTIVE', 'ELIMINATED'].includes(p.status)).length > 1 &&
+    activeSurvivors.length <= 1;
 
   if (nextRound >= match.totalRounds || shouldEndSurvival || activeSurvivors.length === 0) {
     await finalizeMatchInLock(room, match);
     return;
   }
 
-  const qIds = Array.isArray((match.stateJson as Record<string, unknown>)?.questionIds)
-    ? ((match.stateJson as Record<string, unknown>).questionIds as string[])
-    : [];
+  const state = (match.stateJson || {}) as Record<string, unknown>;
+  const roomConfig = sanitizeRoomConfig(
+    (state.config as Record<string, unknown>) || room.configJson,
+    match.mode,
+    match.totalRounds
+  );
+  const now = new Date();
+  await db
+    .update(qaMatches)
+    .set({
+      phase: 'LEADERBOARD',
+      phaseStartedAt: now,
+      phaseEndsAt: new Date(now.getTime() + (roomConfig.leaderboardDurationSec || 5) * 1000),
+    })
+    .where(eq(qaMatches.id, matchId));
+
+  await broadcastRoomUpdate(roomId);
+}
+
+async function transitionLeaderboardToNextInLock(roomId: string, matchId: string) {
+  const [match] = await db.select().from(qaMatches).where(eq(qaMatches.id, matchId)).limit(1);
+  if (!match || match.phase !== 'LEADERBOARD') return;
+
+  const [room] = await db.select().from(qaRooms).where(eq(qaRooms.id, roomId)).limit(1);
+  if (!room) return;
+
+  const players = await db
+    .select()
+    .from(qaRoomPlayers)
+    .where(and(eq(qaRoomPlayers.roomId, roomId), inArray(qaRoomPlayers.status, ['ACTIVE', 'DISCONNECTED', 'ELIMINATED'])));
+
+  const sortedForRanks = [...players].sort(
+    (a, b) => b.score - a.score || b.correctCount - a.correctCount || b.maxStreak - a.maxStreak
+  );
+  const snapshotRanks: Record<string, number> = {};
+  let currentRank = 1;
+  for (let i = 0; i < sortedForRanks.length; i++) {
+    if (i > 0 && sortedForRanks[i].score < sortedForRanks[i - 1].score) {
+      currentRank = i + 1;
+    }
+    snapshotRanks[sortedForRanks[i].userId] = currentRank;
+  }
+
+  const state = (match.stateJson || {}) as Record<string, unknown>;
+  const qIds = Array.isArray(state.questionIds) ? (state.questionIds as string[]) : [];
+  const nextRound = match.roundIndex + 1;
   const nextQId = qIds[nextRound];
-  const [nextQ] = await db.select().from(qaQuestions).where(eq(qaQuestions.id, nextQId)).limit(1);
+  const [nextQ] = nextQId ? await db.select().from(qaQuestions).where(eq(qaQuestions.id, nextQId)).limit(1) : [];
+
   if (!nextQ) {
     await finalizeMatchInLock(room, match);
     return;
@@ -1417,9 +1852,6 @@ async function advanceFromRevealInLock(roomId: string, matchId: string) {
   });
 
   const now = new Date();
-  const limitSec = nextEvent === 'SPEED_ROUND' ? 10 : nextQ.timeLimitSec || 20;
-  const phaseEndsAt = new Date(now.getTime() + limitSec * 1000);
-
   await db.insert(qaMatchRounds).values({
     matchId: match.id,
     roundIndex: nextRound,
@@ -1432,14 +1864,33 @@ async function advanceFromRevealInLock(roomId: string, matchId: string) {
   await db
     .update(qaMatches)
     .set({
-      phase: 'QUESTION',
+      phase: 'NEXT_QUESTION',
       roundIndex: nextRound,
       activeEventKey: nextEvent,
       phaseStartedAt: now,
-      phaseEndsAt,
+      phaseEndsAt: new Date(now.getTime() + 1200),
+      stateJson: {
+        ...state,
+        prevRanks: snapshotRanks,
+      },
     })
     .where(eq(qaMatches.id, match.id));
 
+  await broadcastRoomUpdate(roomId);
+}
+
+async function transitionNextQuestionToIntroInLock(roomId: string, matchId: string) {
+  const [match] = await db.select().from(qaMatches).where(eq(qaMatches.id, matchId)).limit(1);
+  if (!match || match.phase !== 'NEXT_QUESTION') return;
+  const now = new Date();
+  await db
+    .update(qaMatches)
+    .set({
+      phase: 'QUESTION_INTRO',
+      phaseStartedAt: now,
+      phaseEndsAt: new Date(now.getTime() + 1700),
+    })
+    .where(eq(qaMatches.id, match.id));
   await broadcastRoomUpdate(roomId);
 }
 
@@ -1613,7 +2064,7 @@ export async function buildRoomSnapshot(roomId: string, viewerUserId: string): P
   if (!roomRow) throw new Error('Sala no encontrada.');
   const room = roomRow.room;
 
-  const [playerRows, chatRows] = await Promise.all([
+  const [playerRows, chatRows, [{ value: totalQuizQuestions }], cfg] = await Promise.all([
     db
       .select({
         player: qaRoomPlayers,
@@ -1647,7 +2098,17 @@ export async function buildRoomSnapshot(roomId: string, viewerUserId: string): P
       .where(and(eq(qaChatMessages.roomId, roomId), eq(qaChatMessages.isDeleted, false)))
       .orderBy(desc(qaChatMessages.createdAt))
       .limit(40),
+    db.select({ value: sql<number>`count(*)` }).from(qaQuestions).where(eq(qaQuestions.quizId, room.quizId)),
+    getMergedPlatformSettings(),
   ]);
+
+  const totalQuizQNum = Number(totalQuizQuestions || 0);
+  const roomConfig = sanitizeRoomConfig(room.configJson, room.mode, totalQuizQNum);
+
+  const getEffectiveName = (r: (typeof playerRows)[number]) =>
+    (roomConfig.allowCustomNicknames && r.player.customNickname?.trim()) || r.displayName || 'Estudiante';
+
+  const pMap = new Map(playerRows.map((pr) => [pr.player.userId, pr]));
 
   let matchData: QuizArenaRoomSnapshot['match'] = null;
   let myAnswer: QuizArenaRoomSnapshot['myAnswer'] = null;
@@ -1656,13 +2117,10 @@ export async function buildRoomSnapshot(roomId: string, viewerUserId: string): P
   if (room.currentMatchId) {
     const [match] = await db.select().from(qaMatches).where(eq(qaMatches.id, room.currentMatchId)).limit(1);
     if (match) {
-      const qIds = Array.isArray((match.stateJson as Record<string, unknown>)?.questionIds)
-        ? ((match.stateJson as Record<string, unknown>).questionIds as string[])
-        : [];
+      const matchState = (match.stateJson || {}) as Record<string, unknown>;
+      const qIds = Array.isArray(matchState.questionIds) ? (matchState.questionIds as string[]) : [];
       const curQId = qIds[match.roundIndex];
-      const [curQ] = curQId
-        ? await db.select().from(qaQuestions).where(eq(qaQuestions.id, curQId)).limit(1)
-        : [];
+      const [curQ] = curQId ? await db.select().from(qaQuestions).where(eq(qaQuestions.id, curQId)).limit(1) : [];
 
       const [roundAnswers, activeEv] = await Promise.all([
         db
@@ -1675,20 +2133,24 @@ export async function buildRoomSnapshot(roomId: string, viewerUserId: string): P
       ]);
 
       answeredUserIds = new Set(roundAnswers.map((a) => a.userId));
+      const revealAnswers = isAnswerRevealPhase(match.phase);
       const mine = roundAnswers.find((a) => a.userId === viewerUserId);
       if (mine) {
         myAnswer = {
           roundIndex: mine.roundIndex,
-          isCorrect: mine.isCorrect,
-          pointsAwarded: mine.pointsAwarded,
-          speedBonus: mine.speedBonus,
-          streakBonus: mine.streakBonus,
+          submitted: true,
+          isCorrect: revealAnswers ? mine.isCorrect : null,
+          pointsAwarded: revealAnswers ? mine.pointsAwarded : 0,
+          basePoints: revealAnswers
+            ? Math.max(0, mine.pointsAwarded - mine.speedBonus - mine.streakBonus)
+            : 0,
+          speedBonus: revealAnswers ? mine.speedBonus : 0,
+          streakBonus: revealAnswers ? mine.streakBonus : 0,
           responseMs: mine.responseMs,
           answerJson: mine.answerJson,
         };
       }
 
-      const revealAnswers = match.phase === 'REVEAL' || match.phase === 'PODIUM' || match.phase === 'ENDED';
       const evInfo: QuizArenaEventInfo | null = activeEv[0]
         ? {
             key: activeEv[0].key as QuizEventKey,
@@ -1699,11 +2161,63 @@ export async function buildRoomSnapshot(roomId: string, viewerUserId: string): P
           }
         : null;
 
-      const rawPodium = (match.stateJson as Record<string, unknown>)?.podium as
-        | Array<Record<string, unknown>>
-        | undefined;
+      const rawPodium = matchState.podium as Array<Record<string, unknown>> | undefined;
+      const roundResultsMap = (matchState.roundResults as Record<string, QuizQuestionResultsSummary>) || {};
+      const roundPointsMap = (matchState.roundPoints as Record<string, Record<string, number>>) || {};
+      const prevRanksMap = (matchState.prevRanks as Record<string, number>) || {};
 
-      const pMap = new Map(playerRows.map((pr) => [pr.player.userId, pr]));
+      const activeEligibleCount = playerRows.filter(
+        (p) => p.player.status === 'ACTIVE' || p.player.status === 'DISCONNECTED'
+      ).length;
+
+      const currentQuestionResults = ['QUESTION_RESULTS', 'LEADERBOARD', 'NEXT_QUESTION', 'PODIUM', 'ENDED'].includes(
+        match.phase
+      )
+        ? roundResultsMap[String(match.roundIndex)] || null
+        : null;
+
+      const showLeaderboard = ['QUESTION_RESULTS', 'LEADERBOARD', 'NEXT_QUESTION', 'PODIUM'].includes(match.phase);
+      const intermissionLeaderboard = showLeaderboard
+        ? computeIntermissionLeaderboard({
+            roundIndex: match.roundIndex,
+            totalRounds: match.totalRounds,
+            players: playerRows.map((pr) => ({
+              userId: pr.player.userId,
+              displayName: getEffectiveName(pr),
+              accountDisplayName: pr.displayName || 'Estudiante',
+              isCustomNickname: Boolean(roomConfig.allowCustomNicknames && pr.player.customNickname?.trim()),
+              avatarId: pr.player.avatarId,
+              avatarColor: pr.player.avatarColor,
+              avatarUrl: pr.avatarUrl,
+              teamKey: (pr.player.teamKey as 'NONE' | 'TEAM_A' | 'TEAM_B') || 'NONE',
+              score: pr.player.score,
+              correctCount: pr.player.correctCount,
+              maxStreak: pr.player.maxStreak,
+              streak: pr.player.streak,
+              status: pr.player.status,
+            })),
+            previousRanks: prevRanksMap,
+            roundPointsByUser: roundPointsMap[String(match.roundIndex)] || {},
+            viewerUserId,
+          })
+        : null;
+
+      const activeMatchConfig = sanitizeRoomConfig(
+        (matchState.config as Record<string, unknown>) || roomConfig,
+        match.mode,
+        totalQuizQNum || match.totalRounds
+      );
+      const showQuestionPayload =
+        curQ &&
+        !['COUNTDOWN', 'PODIUM', 'ENDED', 'LEADERBOARD', 'NEXT_QUESTION'].includes(match.phase);
+      const sanitizedQ = showQuestionPayload ? sanitizeQuestionForClient(curQ, revealAnswers) : null;
+      if (sanitizedQ) {
+        if (match.activeEventKey === 'SPEED_ROUND') {
+          sanitizedQ.timeLimitSec = 10;
+        } else if (activeMatchConfig.questionDurationSec) {
+          sanitizedQ.timeLimitSec = activeMatchConfig.questionDurationSec;
+        }
+      }
 
       matchData = {
         id: match.id,
@@ -1717,29 +2231,31 @@ export async function buildRoomSnapshot(roomId: string, viewerUserId: string): P
         phaseEndsAt: match.phaseEndsAt.toISOString(),
         serverNow: new Date().toISOString(),
         teamsScore: match.teamsScoreJson || { TEAM_A: 0, TEAM_B: 0 },
-        currentQuestion:
-          curQ && match.phase !== 'COUNTDOWN' && match.phase !== 'PODIUM'
-            ? sanitizeQuestionForClient(curQ, revealAnswers)
-            : null,
+        currentQuestion: sanitizedQ,
         eliminatedHiddenCount: playerRows.filter((p) => p.player.status === 'ELIMINATED').length,
-        roundSummary:
-          match.phase === 'REVEAL'
-            ? {
-                correctCount: roundAnswers.filter((a) => a.isCorrect).length,
-                answeredCount: roundAnswers.length,
-                eliminatedUserIds: playerRows
-                  .filter((p) => p.player.status === 'ELIMINATED')
-                  .map((p) => p.player.userId),
-                eventBanner: evInfo?.name || null,
-              }
-            : undefined,
+        answeredInRoundCount: roundAnswers.length,
+        activeEligibleCount,
+        roundSummary: revealAnswers
+          ? {
+              correctCount: roundAnswers.filter((a) => a.isCorrect).length,
+              answeredCount: roundAnswers.length,
+              eliminatedUserIds: playerRows
+                .filter((p) => p.player.status === 'ELIMINATED')
+                .map((p) => p.player.userId),
+              eventBanner: evInfo?.name || null,
+            }
+          : undefined,
+        questionResults: currentQuestionResults,
+        intermissionLeaderboard,
         podium: rawPodium
           ? rawPodium.map((entry) => {
               const uid = String(entry.userId);
               const pr = pMap.get(uid);
               return {
                 userId: uid,
-                displayName: pr?.displayName || 'Estudiante',
+                displayName: pr ? getEffectiveName(pr) : 'Estudiante',
+                accountDisplayName: pr?.displayName || 'Estudiante',
+                isCustomNickname: Boolean(roomConfig.allowCustomNicknames && pr?.player.customNickname?.trim()),
                 avatarId: pr?.player.avatarId || 'owl',
                 avatarColor: pr?.player.avatarColor || '#2563EB',
                 avatarUrl: pr?.avatarUrl || null,
@@ -1758,32 +2274,38 @@ export async function buildRoomSnapshot(roomId: string, viewerUserId: string): P
     }
   }
 
-  const players: QuizArenaPlayerState[] = playerRows.map((r) => ({
-    userId: r.player.userId,
-    displayName: r.displayName || 'Estudiante',
-    username: r.username,
-    avatarUrl: r.avatarUrl,
-    equippedFrameId: r.equippedFrameId,
-    equippedBadgeId: r.equippedBadgeId,
-    equippedTitle: r.equippedTitle,
-    teamKey: (r.player.teamKey as 'NONE' | 'TEAM_A' | 'TEAM_B') || 'NONE',
-    avatarId: r.player.avatarId,
-    avatarColor: r.player.avatarColor,
-    isReady: r.player.isReady,
-    isHost: r.player.isHost,
-    status: r.player.status as QuizArenaPlayerState['status'],
-    score: r.player.score,
-    lives: r.player.lives,
-    streak: r.player.streak,
-    maxStreak: r.player.maxStreak,
-    correctCount: r.player.correctCount,
-    answeredCount: r.player.answeredCount,
-    raceProgress: r.player.raceProgress,
-    shieldActive: r.player.shieldActive,
-    doubleXpActive: r.player.doubleXpActive,
-    powerupsUsed: r.player.powerupsUsedJson || {},
-    hasAnsweredCurrent: answeredUserIds.has(r.player.userId),
-  }));
+  const players: QuizArenaPlayerState[] = playerRows.map((r) => {
+    const customNick = roomConfig.allowCustomNicknames ? r.player.customNickname?.trim() || null : null;
+    return {
+      userId: r.player.userId,
+      displayName: customNick || r.displayName || 'Estudiante',
+      accountDisplayName: r.displayName || 'Estudiante',
+      customNickname: customNick,
+      isCustomNickname: Boolean(customNick),
+      username: r.username,
+      avatarUrl: r.avatarUrl,
+      equippedFrameId: r.equippedFrameId,
+      equippedBadgeId: r.equippedBadgeId,
+      equippedTitle: r.equippedTitle,
+      teamKey: (r.player.teamKey as 'NONE' | 'TEAM_A' | 'TEAM_B') || 'NONE',
+      avatarId: r.player.avatarId,
+      avatarColor: r.player.avatarColor,
+      isReady: r.player.isReady,
+      isHost: r.player.isHost,
+      status: r.player.status as QuizArenaPlayerState['status'],
+      score: r.player.score,
+      lives: r.player.lives,
+      streak: r.player.streak,
+      maxStreak: r.player.maxStreak,
+      correctCount: r.player.correctCount,
+      answeredCount: r.player.answeredCount,
+      raceProgress: r.player.raceProgress,
+      shieldActive: r.player.shieldActive,
+      doubleXpActive: r.player.doubleXpActive,
+      powerupsUsed: r.player.powerupsUsedJson || {},
+      hasAnsweredCurrent: answeredUserIds.has(r.player.userId),
+    };
+  });
 
   return {
     room: {
@@ -1794,6 +2316,7 @@ export async function buildRoomSnapshot(roomId: string, viewerUserId: string): P
       quizId: room.quizId,
       quizTitle: roomRow.quizTitle,
       quizSubject: roomRow.quizSubject,
+      totalQuizQuestions: totalQuizQNum,
       mode: room.mode as QuizArenaMode,
       visibility: room.visibility as 'PUBLIC' | 'PRIVATE',
       status: room.status as QuizArenaRoomSnapshot['room']['status'],
@@ -1802,19 +2325,24 @@ export async function buildRoomSnapshot(roomId: string, viewerUserId: string): P
       powerupsEnabled: room.powerupsEnabled,
       autoEventsEnabled: room.autoEventsEnabled,
       teamMode: room.teamMode,
+      config: roomConfig,
+      nicknameRules: toQuizNicknameRules(cfg),
       currentMatchId: room.currentMatchId,
     },
     players,
     match: matchData,
     myAnswer,
-    chatMessages: chatRows.reverse().map((m) => ({
-      id: m.id,
-      userId: m.userId,
-      displayName: m.displayName || 'Sistema',
-      body: m.body,
-      isSystem: m.isSystem,
-      createdAt: m.createdAt.toISOString(),
-    })),
+    chatMessages: chatRows.reverse().map((m) => {
+      const pr = pMap.get(m.userId);
+      return {
+        id: m.id,
+        userId: m.userId,
+        displayName: pr ? getEffectiveName(pr) : m.displayName || 'Sistema',
+        body: m.body,
+        isSystem: m.isSystem,
+        createdAt: m.createdAt.toISOString(),
+      };
+    }),
   };
 }
 
@@ -1850,27 +2378,21 @@ export function startQuizArenaClockTicker() {
           if (new Date(fresh.phaseEndsAt).getTime() > Date.now()) return;
 
           if (fresh.phase === 'COUNTDOWN') {
-            const qIds = Array.isArray((fresh.stateJson as Record<string, unknown>)?.questionIds)
-              ? ((fresh.stateJson as Record<string, unknown>).questionIds as string[])
-              : [];
-            const [firstQ] = qIds[0]
-              ? await db.select().from(qaQuestions).where(eq(qaQuestions.id, qIds[0])).limit(1)
-              : [];
-            const limitSec = fresh.activeEventKey === 'SPEED_ROUND' ? 10 : firstQ?.timeLimitSec || 20;
-            const started = new Date();
-            await db
-              .update(qaMatches)
-              .set({
-                phase: 'QUESTION',
-                phaseStartedAt: started,
-                phaseEndsAt: new Date(started.getTime() + limitSec * 1000),
-              })
-              .where(eq(qaMatches.id, fresh.id));
-            await broadcastRoomUpdate(fresh.roomId);
-          } else if (fresh.phase === 'QUESTION') {
-            await transitionQuestionToRevealInLock(fresh.roomId, fresh.id);
-          } else if (fresh.phase === 'REVEAL') {
-            await advanceFromRevealInLock(fresh.roomId, fresh.id);
+            await transitionCountdownToIntroInLock(fresh.roomId, fresh.id);
+          } else if (fresh.phase === 'QUESTION_INTRO') {
+            await transitionIntroToAnsweringInLock(fresh.roomId, fresh.id);
+          } else if (fresh.phase === 'ANSWERING') {
+            await transitionAnsweringToLockedInLock(fresh.roomId, fresh.id);
+          } else if (fresh.phase === 'ANSWER_LOCKED') {
+            await transitionLockedToRevealInLock(fresh.roomId, fresh.id);
+          } else if (fresh.phase === 'ANSWER_REVEAL') {
+            await transitionRevealToResultsInLock(fresh.roomId, fresh.id);
+          } else if (fresh.phase === 'QUESTION_RESULTS') {
+            await advanceFromResultsInLock(fresh.roomId, fresh.id);
+          } else if (fresh.phase === 'LEADERBOARD') {
+            await transitionLeaderboardToNextInLock(fresh.roomId, fresh.id);
+          } else if (fresh.phase === 'NEXT_QUESTION') {
+            await transitionNextQuestionToIntroInLock(fresh.roomId, fresh.id);
           }
         });
       }
@@ -1879,7 +2401,7 @@ export function startQuizArenaClockTicker() {
     } finally {
       tickerBusy = false;
     }
-  }, 850);
+  }, 400);
 }
 
 // ==================== STATS, LEADERBOARD, REPORTS ====================

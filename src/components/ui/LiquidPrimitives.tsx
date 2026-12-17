@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { motion, AnimatePresence, useReducedMotion } from 'motion/react';
-import { X } from 'lucide-react';
+import { motion, useReducedMotion } from 'motion/react';
 import { useTheme } from '../../contexts/ThemeContext.tsx';
+import { GlobalModal } from './GlobalModalSystem.tsx';
 
 export interface GlassPanelProps {
   children: React.ReactNode;
@@ -125,6 +125,8 @@ export function GlassModal({
   children,
   footer,
   maxWidthClass = 'max-w-lg',
+  isDirty = false,
+  preventBackdropClose = false,
 }: {
   open: boolean;
   onClose: () => void;
@@ -133,70 +135,22 @@ export function GlassModal({
   children: React.ReactNode;
   footer?: React.ReactNode;
   maxWidthClass?: string;
+  isDirty?: boolean;
+  preventBackdropClose?: boolean;
 }) {
-  const prefersReducedMotion = useReducedMotion();
-  const { effectiveReduceMotion } = useTheme();
-  const skipMotion = prefersReducedMotion || effectiveReduceMotion;
-
-  useEffect(() => {
-    if (!open) return;
-    const handleKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', handleKey);
-    return () => window.removeEventListener('keydown', handleKey);
-  }, [open, onClose]);
-
   return (
-    <AnimatePresence>
-      {open && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
-          role="dialog"
-          aria-modal="true"
-        >
-          <motion.div
-            initial={skipMotion ? false : { opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={skipMotion ? undefined : { opacity: 0 }}
-            onClick={onClose}
-            className="fixed inset-0 bg-slate-950/45 backdrop-blur-sm"
-          />
-          <motion.div
-            initial={skipMotion ? false : { opacity: 0, scale: 0.97, y: 10 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={skipMotion ? undefined : { opacity: 0, scale: 0.97, y: 8 }}
-            transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
-            className={`relative z-10 w-full ${maxWidthClass} ms-spotlight-glass rounded-[var(--ms-radius-card)] overflow-hidden flex flex-col max-h-[90vh]`}
-          >
-            <div className="px-6 py-4 border-b ms-hairline flex items-start justify-between gap-3">
-              <div className="min-w-0">
-                <h2 className="font-display text-base font-bold text-[var(--ms-text)] truncate">
-                  {title}
-                </h2>
-                {subtitle && (
-                  <p className="text-xs text-[var(--ms-text-muted)] mt-0.5">{subtitle}</p>
-                )}
-              </div>
-              <button
-                type="button"
-                onClick={onClose}
-                aria-label="Cerrar"
-                className="w-8 h-8 rounded-xl ms-surface-inset flex items-center justify-center text-[var(--ms-text-muted)] hover:text-[var(--ms-text)] shrink-0"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="p-6 overflow-y-auto flex-1">{children}</div>
-            {footer && (
-              <div className="px-6 py-4 border-t ms-hairline flex items-center justify-end gap-2 bg-[var(--ms-surface-inset)]">
-                {footer}
-              </div>
-            )}
-          </motion.div>
-        </div>
-      )}
-    </AnimatePresence>
+    <GlobalModal
+      open={open}
+      onClose={onClose}
+      title={title}
+      subtitle={subtitle}
+      footer={footer}
+      maxWidthClass={maxWidthClass}
+      isDirty={isDirty}
+      preventBackdropClose={preventBackdropClose}
+    >
+      {children}
+    </GlobalModal>
   );
 }
 

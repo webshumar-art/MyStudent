@@ -1,6 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Calendar as CalendarIcon, ChevronLeft, ChevronRight, X } from 'lucide-react';
 import { useI18n } from '../../contexts/I18nContext.tsx';
+import {
+  FloatingPopoverPortal,
+  PORTAL_BASE_ZINDEX,
+  useFloatingPopoverPosition,
+} from './PortalLayer.tsx';
 
 export interface CalendarDateIndicator {
   exam?: boolean;
@@ -52,6 +57,13 @@ export function CalendarDatePicker({
   const [yearOpen, setYearOpen] = useState(false);
   const [cursor, setCursor] = useState<Date>(() => parseYyyyMmDd(value) || new Date());
   const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
+  const coords = useFloatingPopoverPosition(open, triggerRef, {
+    matchAnchorWidth: false,
+    minWidth: 296,
+    preferredHeight: 340,
+  });
 
   useEffect(() => {
     const parsed = parseYyyyMmDd(value);
@@ -64,12 +76,18 @@ export function CalendarDatePicker({
       return;
     }
     const onPointerDown = (evt: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(evt.target as Node)) {
+      const target = evt.target as Node;
+      if (
+        rootRef.current &&
+        !rootRef.current.contains(target) &&
+        (!popoverRef.current || !popoverRef.current.contains(target))
+      ) {
         setOpen(false);
       }
     };
     const onKeyDown = (evt: KeyboardEvent) => {
       if (evt.key === 'Escape') {
+        evt.stopPropagation();
         setOpen(false);
       } else if (evt.key === 'ArrowLeft') {
         setCursor((prev) => new Date(prev.getFullYear(), prev.getMonth(), prev.getDate() - 1, 12));
@@ -84,10 +102,10 @@ export function CalendarDatePicker({
       }
     };
     document.addEventListener('mousedown', onPointerDown);
-    document.addEventListener('keydown', onKeyDown);
+    document.addEventListener('keydown', onKeyDown, true);
     return () => {
       document.removeEventListener('mousedown', onPointerDown);
-      document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('keydown', onKeyDown, true);
     };
   }, [open]);
 
@@ -147,6 +165,7 @@ export function CalendarDatePicker({
 
       <div className="flex items-center gap-1.5">
         <button
+          ref={triggerRef}
           type="button"
           disabled={disabled}
           onClick={() => setOpen((o) => !o)}
@@ -187,12 +206,22 @@ export function CalendarDatePicker({
         </button>
       </div>
 
-      {open && (
-        <div
-          role="dialog"
-          aria-label="Selector visual de fecha"
-          className="absolute left-0 z-50 mt-2 w-72 sm:w-80 ms-spotlight-glass rounded-2xl p-3.5 space-y-3"
-        >
+      <FloatingPopoverPortal open={open && Boolean(coords)}>
+        {coords && (
+          <div
+            ref={popoverRef}
+            role="dialog"
+            aria-label="Selector visual de fecha"
+            style={{
+              position: 'fixed',
+              zIndex: PORTAL_BASE_ZINDEX.popover,
+              left: `${coords.left}px`,
+              top: coords.placement === 'bottom' ? `${coords.top}px` : undefined,
+              bottom:
+                coords.placement === 'top' ? `${window.innerHeight - coords.top}px` : undefined,
+            }}
+            className="w-72 sm:w-80 ms-spotlight-glass rounded-2xl p-3.5 space-y-3 shadow-2xl"
+          >
           {/* Month / Year header */}
           <div className="flex items-center justify-between gap-2">
             <button
@@ -340,8 +369,9 @@ export function CalendarDatePicker({
               </span>
             )}
           </div>
-        </div>
-      )}
+          </div>
+        )}
+      </FloatingPopoverPortal>
     </div>
   );
 }

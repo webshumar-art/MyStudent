@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ArrowRight,
   Award,
@@ -34,6 +35,14 @@ import {
 } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
 import { useAuth } from '../../contexts/AuthContext.tsx';
+import {
+  acquireBodyScrollLock,
+  ensurePortalRoot,
+  isTopMostModal,
+  registerModalInStack,
+  releaseBodyScrollLock,
+  unregisterModalFromStack,
+} from '../ui/GlobalModalSystem.tsx';
 import type { AnyAppRoute } from '../../types/mystudent.ts';
 
 type CommandGroup =
@@ -776,11 +785,20 @@ export function CommandPaletteModal({
     setActiveIndex(0);
   }, [query]);
 
+  const modalId = useId();
+  const prevFocusRef = useRef<HTMLElement | null>(null);
+
   useEffect(() => {
     if (!open) return;
+    prevFocusRef.current = document.activeElement as HTMLElement | null;
+    registerModalInStack(modalId);
+    acquireBodyScrollLock();
+
     const onKey = (e: KeyboardEvent) => {
+      if (!isTopMostModal(modalId)) return;
       if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
         onClose();
       } else if (e.key === 'ArrowDown') {
         e.preventDefault();
@@ -795,15 +813,25 @@ export function CommandPaletteModal({
         filtered[activeIndex].onSelect();
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, filtered, activeIndex, onClose]);
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      unregisterModalFromStack(modalId);
+      releaseBodyScrollLock();
+      const prev = prevFocusRef.current;
+      if (prev && typeof prev.focus === 'function' && document.contains(prev)) {
+        window.requestAnimationFrame(() => prev.focus({ preventScroll: true }));
+      }
+    };
+  }, [open, modalId, filtered, activeIndex, onClose]);
 
   if (!open) return null;
+  const portalRoot = ensurePortalRoot('modal');
+  if (!portalRoot) return null;
 
-  return (
+  return createPortal(
     <div
-      className="fixed inset-0 z-[80] flex items-start justify-center bg-slate-950/48 backdrop-blur-md p-3 sm:p-6 pt-[8vh]"
+      className="fixed inset-0 z-[9150] flex items-start justify-center bg-slate-950/48 backdrop-blur-md p-3 sm:p-6 pt-[8vh]"
       role="dialog"
       aria-modal="true"
       aria-label="Buscador global y acciones rápidas"
@@ -891,6 +919,7 @@ export function CommandPaletteModal({
           <span className="font-mono hidden sm:inline">Ctrl/Cmd + K</span>
         </div>
       </div>
-    </div>
+    </div>,
+    portalRoot
   );
 }

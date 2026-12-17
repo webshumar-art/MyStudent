@@ -333,6 +333,14 @@ export interface ServerActiveActivitiesPayload {
       totalRounds: number;
       lastSeenAt: string;
     }>;
+    quizArenaRooms?: Array<{
+      roomId: string;
+      code: string;
+      title: string;
+      mode: string;
+      status: string;
+      lastSeenAt: string;
+    }>;
   };
 }
 

@@ -21,6 +21,7 @@ import { apiFetch } from '../../lib/api.ts';
 import { Avatar } from '../../components/ui/Avatar.tsx';
 import { EmptyState } from '../../components/ui/EmptyState.tsx';
 import { LoadingState } from '../../components/ui/LoadingState.tsx';
+import { GlobalModal } from '../../components/ui/GlobalModalSystem.tsx';
 
 export interface ActivityTimelineEntry {
   id: string;
@@ -494,66 +495,36 @@ export function UserActivityHistoryModal({
   if (!user) return null;
 
   return (
-    <div
-      className="fixed inset-0 z-[92] flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-2 sm:p-4"
-      role="dialog"
-      aria-modal="true"
+    <GlobalModal
+      open={Boolean(user)}
+      onClose={onClose}
+      maxWidthClass="max-w-4xl"
+      icon={<Avatar name={user.displayName} src={user.avatarUrl || null} size="sm" />}
+      eyebrow={
+        user.isOnline !== undefined
+          ? user.isOnline
+            ? 'Actividad · En línea ahora'
+            : 'Actividad · Desconectado'
+          : 'Registro de actividad'
+      }
+      title={`Historial de actividad · ${user.displayName}`}
+      subtitle="Dónde ha estado y qué ha hecho · Última semana por defecto (máx. 30 días)"
+      headerActions={
+        onOpenDossier ? (
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              onOpenDossier(user.id);
+            }}
+            className="rounded-xl ms-surface-inset px-3 py-1.5 text-xs font-semibold text-[var(--ms-text)] hover:border-[var(--ms-electric)] hidden sm:inline-flex items-center whitespace-nowrap"
+          >
+            Abrir expediente
+          </button>
+        ) : undefined
+      }
     >
-      <div className="w-full max-w-4xl max-h-[93dvh] flex flex-col overflow-hidden rounded-2xl sm:rounded-3xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 shadow-2xl">
-        <div className="px-4 sm:px-6 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 bg-slate-50/90 dark:bg-slate-900/90">
-          <div className="flex items-center gap-3 min-w-0">
-            <Avatar name={user.displayName} src={user.avatarUrl || null} size="sm" />
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <h2 className="font-display text-sm sm:text-base font-bold truncate">
-                  Historial de actividad · {user.displayName}
-                </h2>
-                {user.isOnline !== undefined && (
-                  <span
-                    className={`rounded-md px-1.5 py-0.5 text-[10px] font-bold shrink-0 ${
-                      user.isOnline
-                        ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-                        : 'bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
-                    }`}
-                  >
-                    {user.isOnline ? 'En línea' : 'Desconectado'}
-                  </span>
-                )}
-              </div>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                Dónde ha estado y qué ha hecho · Última semana por defecto (máx. 30 días)
-              </p>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            {onOpenDossier && (
-              <button
-                type="button"
-                onClick={() => {
-                  onClose();
-                  onOpenDossier(user.id);
-                }}
-                className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 min-h-[38px] text-xs font-semibold hover:bg-slate-100 dark:hover:bg-slate-700 hidden sm:inline-flex items-center"
-              >
-                Abrir expediente
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 min-w-[38px] min-h-[38px] flex items-center justify-center"
-              aria-label="Cerrar historial"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-        </div>
-
-        <div className="flex-1 overflow-y-auto p-3.5 sm:p-5">
-          <UserActivityHistoryView userId={user.id} />
-        </div>
-      </div>
-    </div>
+      <UserActivityHistoryView userId={user.id} />
+    </GlobalModal>
   );
 }

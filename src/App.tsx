@@ -29,6 +29,7 @@ import { LoadingState } from './components/ui/LoadingState.tsx';
 import { AppShell } from './components/layout/AppShell.tsx';
 import { GlobalAlertModal } from './components/modals/GlobalAlertModal.tsx';
 import { ScreenShareRequestOverlay } from './components/modals/ScreenShareRequestOverlay.tsx';
+import { GlobalModal } from './components/ui/GlobalModalSystem.tsx';
 import { LandingView } from './modules/landing/LandingView.tsx';
 import { AuthView } from './modules/auth/AuthView.tsx';
 import { OnboardingView } from './modules/auth/OnboardingView.tsx';
@@ -122,6 +123,7 @@ const ResourceExchangeView = lazy(() =>
   }))
 );
 
+
 const PENDING_INVITE_KEY = 'mystudent_pending_invite';
 const PENDING_FAMILY_INVITE_KEY = 'mystudent_pending_family_invite';
 const PENDING_SHARE_KEY = 'mystudent_pending_share';
@@ -145,6 +147,9 @@ function captureDeepLinkParams(): {
   share: string | null;
   roomCode: string | null;
   roomId: string | null;
+  quizJoinCode: string | null;
+  portfolioUser: string | null;
+  portfolioToken: string | null;
   authMode: 'login' | 'register' | null;
   initialRoute: AppRoute;
   initialSubTab?: string;
@@ -152,6 +157,7 @@ function captureDeepLinkParams(): {
   try {
     const url = new URL(window.location.href);
     const initialPath = url.pathname;
+    const routeParam = url.searchParams.get('route');
     let invite =
       url.searchParams.get('invite') ||
       url.searchParams.get('ref') ||
@@ -166,10 +172,24 @@ function captureDeepLinkParams(): {
       url.searchParams.get('creator_invite') ||
       sessionStorage.getItem(PENDING_CREATOR_INVITE_KEY);
     let share = url.searchParams.get('share') || sessionStorage.getItem(PENDING_SHARE_KEY);
-    let roomCode =
-      url.searchParams.get('roomCode') ||
-      url.searchParams.get('code') ||
-      sessionStorage.getItem(PENDING_ROOM_CODE_KEY);
+    const isQuizRoute =
+      routeParam === 'quiz_arena' ||
+      routeParam === 'quiz-arena' ||
+      url.pathname.startsWith('/quiz-arena') ||
+      url.searchParams.has('join');
+    const isPortfolioRoute =
+      routeParam === 'portfolio' ||
+      url.pathname.startsWith('/portfolio');
+    const quizJoinCode = isQuizRoute
+      ? (url.searchParams.get('join') || url.searchParams.get('code') || null)
+      : null;
+    const portfolioUser = isPortfolioRoute ? url.searchParams.get('user') : null;
+    const portfolioToken = isPortfolioRoute ? url.searchParams.get('token') : null;
+    let roomCode = !isQuizRoute
+      ? url.searchParams.get('roomCode') ||
+        url.searchParams.get('code') ||
+        sessionStorage.getItem(PENDING_ROOM_CODE_KEY)
+      : sessionStorage.getItem(PENDING_ROOM_CODE_KEY);
     let roomId = url.searchParams.get('room') || sessionStorage.getItem(PENDING_ROOM_ID_KEY);
     const authParam = url.searchParams.get('auth');
     const authMode =
@@ -220,6 +240,8 @@ function captureDeepLinkParams(): {
       url.searchParams.has('share') ||
       url.searchParams.has('roomCode') ||
       url.searchParams.has('code') ||
+      url.searchParams.has('join') ||
+      url.searchParams.has('route') ||
       url.searchParams.has('room') ||
       url.searchParams.has('auth') ||
       url.pathname.startsWith('/invite/') ||
@@ -233,7 +255,11 @@ function captureDeepLinkParams(): {
       window.history.replaceState(
         {},
         document.title,
-        roomCode || roomId
+        isQuizRoute
+          ? '/quiz-arena'
+          : isPortfolioRoute
+          ? '/portfolio'
+          : roomCode || roomId
           ? '/estudio/study-rooms'
           : hasCreatorInviteLink
           ? '/creator'
@@ -253,9 +279,48 @@ function captureDeepLinkParams(): {
         share,
         roomCode,
         roomId,
+        quizJoinCode: null,
+        portfolioUser: null,
+        portfolioToken: null,
         authMode: authMode || 'register',
         initialRoute: 'family',
         initialSubTab: 'overview',
+      };
+    }
+
+    if (isQuizRoute) {
+      return {
+        invite,
+        familyInvite,
+        creatorPromo: creatorPromo || url.searchParams.get('ref'),
+        creatorPromoSourcePath: initialPath,
+        creatorInvite,
+        share,
+        roomCode,
+        roomId,
+        quizJoinCode,
+        portfolioUser: null,
+        portfolioToken: null,
+        authMode,
+        initialRoute: 'quiz_arena',
+      };
+    }
+
+    if (isPortfolioRoute) {
+      return {
+        invite,
+        familyInvite,
+        creatorPromo: creatorPromo || url.searchParams.get('ref'),
+        creatorPromoSourcePath: initialPath,
+        creatorInvite,
+        share,
+        roomCode,
+        roomId,
+        quizJoinCode: null,
+        portfolioUser,
+        portfolioToken,
+        authMode,
+        initialRoute: 'portfolio',
       };
     }
 
@@ -269,6 +334,9 @@ function captureDeepLinkParams(): {
         share,
         roomCode,
         roomId,
+        quizJoinCode: null,
+        portfolioUser: null,
+        portfolioToken: null,
         authMode,
         initialRoute: 'study',
         initialSubTab: 'study_rooms',
@@ -285,12 +353,17 @@ function captureDeepLinkParams(): {
         share,
         roomCode,
         roomId,
+        quizJoinCode: null,
+        portfolioUser: null,
+        portfolioToken: null,
         authMode,
         initialRoute: 'creator',
       };
     }
 
-    const parsed = parsePathnameToTarget(url.pathname, 'ADMIN');
+    const parsed = routeParam
+      ? normalizeRouteTarget(routeParam, undefined, 'ADMIN')
+      : parsePathnameToTarget(url.pathname, 'ADMIN');
     return {
       invite,
       familyInvite,
@@ -300,6 +373,9 @@ function captureDeepLinkParams(): {
       share,
       roomCode,
       roomId,
+      quizJoinCode: null,
+      portfolioUser: null,
+      portfolioToken: null,
       authMode,
       initialRoute: parsed.route,
       initialSubTab: parsed.subTab,
@@ -314,6 +390,9 @@ function captureDeepLinkParams(): {
       share: null,
       roomCode: null,
       roomId: null,
+      quizJoinCode: null,
+      portfolioUser: null,
+      portfolioToken: null,
       authMode: null,
       initialRoute: 'dashboard',
     };
@@ -345,6 +424,15 @@ function AppContent() {
   const [pendingShare, setPendingShare] = useState<string | null>(initialDeepLink.share);
   const [pendingRoomCode, setPendingRoomCode] = useState<string | null>(initialDeepLink.roomCode);
   const [pendingRoomId, setPendingRoomId] = useState<string | null>(initialDeepLink.roomId);
+  const [pendingQuizJoinCode, setPendingQuizJoinCode] = useState<string | null>(
+    initialDeepLink.quizJoinCode
+  );
+  const [pendingPortfolioUser, setPendingPortfolioUser] = useState<string | null>(
+    initialDeepLink.portfolioUser
+  );
+  const [pendingPortfolioToken, setPendingPortfolioToken] = useState<string | null>(
+    initialDeepLink.portfolioToken
+  );
   const [showAuthScreen, setShowAuthScreen] = useState<boolean>(
     Boolean(initialDeepLink.authMode)
   );
@@ -911,7 +999,14 @@ function AppContent() {
               )}
 
               {route === 'quiz_arena' && (
-                <QuizArenaHubView />
+                <QuizArenaHubView
+                  initialRoomId={pendingRoomId}
+                  initialJoinCode={pendingQuizJoinCode}
+                  onConsumedDeepLink={() => {
+                    setPendingRoomId(null);
+                    setPendingQuizJoinCode(null);
+                  }}
+                />
               )}
 
               {route === 'seasons' && (
@@ -923,7 +1018,14 @@ function AppContent() {
               )}
 
               {route === 'portfolio' && (
-                <PortfolioView />
+                <PortfolioView
+                  initialUserId={pendingPortfolioUser}
+                  initialToken={pendingPortfolioToken}
+                  onConsumedDeepLink={() => {
+                    setPendingPortfolioUser(null);
+                    setPendingPortfolioToken(null);
+                  }}
+                />
               )}
 
               {route === 'resource_exchange' && (
@@ -942,50 +1044,41 @@ function AppContent() {
         )}
       </AppShell>
 
-      {sharedModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 backdrop-blur-xs p-4">
-          <div className="w-full max-w-lg max-h-[90dvh] overflow-y-auto overscroll-contain ms-spotlight-glass rounded-3xl p-6 space-y-4">
-            <div className="flex items-start justify-between gap-4">
-              <div className="flex items-center gap-2">
-                {sharedModal.resourceType === 'NOTE' ? (
-                  <BookOpen className="w-5 h-5 text-blue-600" />
-                ) : sharedModal.resourceType === 'EVENT' ? (
-                  <Calendar className="w-5 h-5 text-blue-600" />
-                ) : (
-                  <Users className="w-5 h-5 text-blue-600" />
-                )}
-                <div>
-                  <p className="text-xs font-mono uppercase text-slate-500">
-                    Contenido compartido · {sharedModal.resourceType}
-                  </p>
-                  <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
-                    {String(
-                      sharedModal.resource.title ||
-                        sharedModal.resource.name ||
-                        sharedModal.resource.targetName ||
-                        'Recurso compartido'
-                    )}
-                  </h2>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSharedModal(null)}
-                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
-                aria-label="Cerrar vista previa"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
+      <GlobalModal
+        open={Boolean(sharedModal)}
+        onClose={() => setSharedModal(null)}
+        maxWidthClass="max-w-lg"
+        eyebrow={sharedModal ? `Contenido compartido · ${sharedModal.resourceType}` : undefined}
+        title={
+          sharedModal
+            ? String(
+                sharedModal.resource.title ||
+                  sharedModal.resource.name ||
+                  sharedModal.resource.targetName ||
+                  'Recurso compartido'
+              )
+            : ''
+        }
+        icon={
+          sharedModal?.resourceType === 'NOTE' ? (
+            <BookOpen className="w-5 h-5" />
+          ) : sharedModal?.resourceType === 'EVENT' ? (
+            <Calendar className="w-5 h-5" />
+          ) : (
+            <Users className="w-5 h-5" />
+          )
+        }
+      >
+        {sharedModal && (
+          <div className="space-y-4">
             {sharedModal.resourceType === 'NOTE' && (
               <div className="space-y-3">
                 {Boolean(sharedModal.resource.subjectName) && (
-                  <p className="text-xs text-slate-500">
+                  <p className="text-xs text-[var(--ms-text-muted)]">
                     Asignatura: <strong>{String(sharedModal.resource.subjectName)}</strong>
                   </p>
                 )}
-                <div className="max-h-60 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-4 text-sm text-slate-700 dark:text-slate-200 whitespace-pre-wrap">
+                <div className="max-h-60 overflow-y-auto rounded-2xl ms-surface-inset p-4 text-sm text-[var(--ms-text)] whitespace-pre-wrap">
                   {String(sharedModal.resource.content || 'Sin contenido de texto.')}
                 </div>
                 {sharedModal.permission === 'DOWNLOAD' && sharedModal.resource.attachmentUrl ? (
@@ -1083,8 +1176,8 @@ function AppContent() {
               </div>
             )}
           </div>
-        </div>
-      )}
+        )}
+      </GlobalModal>
 
       {!isFamilyAccount && (
         <>

@@ -115,6 +115,7 @@ export async function getDynamicMissionsOverview(userId: string) {
       targetCount: target,
       xpReward: m.xpReward,
       coinReward: m.coinReward,
+      seasonPointsReward: m.seasonPointsReward || (m.frequency === 'SEASONAL' ? 120 : m.frequency === 'WEEKLY' ? 75 : 40),
       seasonId: m.seasonId,
       periodKey,
       progress,
@@ -127,11 +128,17 @@ export async function getDynamicMissionsOverview(userId: string) {
     };
   });
 
+  const dailyResetAt = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 0)).toISOString();
+  const daysUntilSunday = (7 - now.getUTCDay()) % 7 || 7;
+  const weeklyResetAt = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + daysUntilSunday)).toISOString();
+
   return {
     missions: items,
     history: claimsRows,
     activeSeasonId: activeSeason?.id || null,
     activeSeasonName: activeSeason?.name || null,
+    dailyResetAt,
+    weeklyResetAt,
   };
 }
 
@@ -356,7 +363,14 @@ export async function claimMissionReward(userId: string, missionId: string, expl
     }
 
     if (activeSeason && !activeSeason.isPaused) {
-      const bonusSeasonPts = m.frequency === 'SEASONAL' ? 120 : m.frequency === 'WEEKLY' ? 75 : 40;
+      const bonusSeasonPts =
+        m.seasonPointsReward > 0
+          ? m.seasonPointsReward
+          : m.frequency === 'SEASONAL'
+          ? 120
+          : m.frequency === 'WEEKLY'
+          ? 75
+          : 40;
       const [st] = await tx
         .select()
         .from(seasonStandings)

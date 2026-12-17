@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
-import { Cookie, Settings, ShieldCheck, X } from 'lucide-react';
+import { Cookie, Settings, ShieldCheck } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
+import { GlobalModal } from '../ui/GlobalModalSystem.tsx';
 
 export const COOKIE_CONSENT_STORAGE_KEY = 'mystudent_cookie_consent';
 
@@ -152,116 +153,95 @@ export function CookieConsentBanner({
         </div>
       )}
 
-      {showPreferencesModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-lg max-h-[90dvh] overflow-y-auto overscroll-contain rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-2xl space-y-5">
-            <div className="flex items-start justify-between gap-4">
-              <div className="flex items-center gap-2.5">
-                <div className="w-9 h-9 rounded-xl bg-blue-50 dark:bg-blue-950/40 text-blue-600 flex items-center justify-center shrink-0">
-                  <ShieldCheck className="w-5 h-5" />
-                </div>
-                <div>
-                  <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
-                    Configuración de cookies y seguimiento
-                  </h3>
-                  <p className="text-xs text-slate-500">
-                    Controla qué tecnologías opcionales autorizas en tu navegador.
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowPreferencesModal(false)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
-                aria-label="Cerrar modal"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="space-y-3.5 text-xs">
-              <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3.5 bg-slate-50 dark:bg-slate-950 flex items-start justify-between gap-3">
-                <div className="space-y-0.5">
-                  <div className="flex items-center gap-2">
-                    <span className="font-semibold text-slate-900 dark:text-white">
-                      Estrictamente necesarias
-                    </span>
-                    <span className="rounded-full bg-slate-200 dark:bg-slate-800 px-2 py-0.5 text-[10px] font-mono text-slate-700 dark:text-slate-300">
-                      Obligatorias
-                    </span>
-                  </div>
-                  <p className="text-slate-500 text-[11px] leading-relaxed">
-                    Mantienen tu sesión activa mediante tokens seguros, protegen contra ataques
-                    CSRF y guardan tu elección de consentimiento. No se pueden desactivar.
-                  </p>
-                </div>
-                <input
-                  type="checkbox"
-                  checked
-                  disabled
-                  className="mt-1 h-4 w-4 rounded text-blue-600 border-slate-300 dark:border-slate-700 opacity-60 cursor-not-allowed"
-                />
-              </div>
-
-              <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3.5 bg-white dark:bg-slate-900 flex items-start justify-between gap-3">
-                <div className="space-y-0.5">
-                  <span className="font-semibold text-slate-900 dark:text-white">
-                    Preferencias de interfaz
-                  </span>
-                  <p className="text-slate-500 text-[11px] leading-relaxed">
-                    Recuerdan el modo oscuro/claro y el idioma preferido de la plataforma entre
-                    sesiones.
-                  </p>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={preferencesChecked}
-                  onChange={(e) => setPreferencesChecked(e.target.checked)}
-                  className="mt-1 h-4 w-4 rounded text-blue-600 border-slate-300 dark:border-slate-700 focus:ring-blue-500 cursor-pointer"
-                />
-              </div>
-
-              <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3.5 bg-white dark:bg-slate-900 flex items-start justify-between gap-3">
-                <div className="space-y-0.5">
-                  <span className="font-semibold text-slate-900 dark:text-white">
-                    Analítica y rendimiento opcional
-                  </span>
-                  <p className="text-slate-500 text-[11px] leading-relaxed">
-                    Permite evaluar el rendimiento técnico y uso general sin identificadores
-                    personales (@vercel/analytics y speed-insights).{' '}
-                    <strong>No recopila perfiles publicitarios ni datos de asignaturas</strong>.
-                  </p>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={analyticsChecked}
-                  onChange={(e) => setAnalyticsChecked(e.target.checked)}
-                  className="mt-1 h-4 w-4 rounded text-blue-600 border-slate-300 dark:border-slate-700 focus:ring-blue-500 cursor-pointer"
-                />
-              </div>
-            </div>
-
-            <div className="pt-2 flex flex-col sm:flex-row items-center justify-end gap-2 border-t border-slate-100 dark:border-slate-800">
-              <button
-                type="button"
-                onClick={() => saveConsent(false, preferencesChecked)}
-                disabled={saving}
-                className="w-full sm:w-auto rounded-xl border border-slate-300 dark:border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
-              >
-                Rechazar opcionales
-              </button>
-              <button
-                type="button"
-                onClick={() => saveConsent(analyticsChecked, preferencesChecked)}
-                disabled={saving}
-                className="w-full sm:w-auto rounded-xl bg-blue-600 hover:bg-blue-500 px-4 py-2 text-xs font-semibold text-white shadow-sm transition-colors"
-              >
-                Guardar mis preferencias
-              </button>
-            </div>
+      <GlobalModal
+        open={showPreferencesModal}
+        onClose={() => setShowPreferencesModal(false)}
+        maxWidthClass="max-w-lg"
+        eyebrow="Privacidad y control"
+        title="Configuración de cookies y seguimiento"
+        subtitle="Controla qué tecnologías opcionales autorizas en tu navegador."
+        icon={<ShieldCheck className="w-5 h-5" />}
+        footer={
+          <div className="w-full flex flex-col sm:flex-row items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => saveConsent(false, preferencesChecked)}
+              disabled={saving}
+              className="w-full sm:w-auto rounded-xl ms-surface px-3.5 py-2 text-xs font-medium text-[var(--ms-text)] transition-colors"
+            >
+              Rechazar opcionales
+            </button>
+            <button
+              type="button"
+              onClick={() => saveConsent(analyticsChecked, preferencesChecked)}
+              disabled={saving}
+              className="w-full sm:w-auto rounded-xl liquid-btn-primary px-4 py-2 text-xs font-semibold text-white transition-colors"
+            >
+              Guardar mis preferencias
+            </button>
           </div>
+        }
+      >
+        <div className="space-y-3 text-xs">
+          <div className="rounded-2xl ms-surface-inset p-3.5 flex items-start justify-between gap-3">
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-2">
+                <span className="font-semibold text-[var(--ms-text)]">
+                  Estrictamente necesarias
+                </span>
+                <span className="text-[10px] font-mono text-[var(--ms-text-muted)] uppercase">
+                  · Obligatorias
+                </span>
+              </div>
+              <p className="text-[var(--ms-text-muted)] text-[11px] leading-relaxed">
+                Mantienen tu sesión activa mediante tokens seguros, protegen contra ataques
+                CSRF y guardan tu elección de consentimiento. No se pueden desactivar.
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              checked
+              disabled
+              className="mt-1 h-4 w-4 rounded text-blue-600 opacity-60 cursor-not-allowed"
+            />
+          </div>
+
+          <label className="rounded-2xl ms-surface p-3.5 flex items-start justify-between gap-3 cursor-pointer">
+            <div className="space-y-0.5">
+              <span className="font-semibold text-[var(--ms-text)]">
+                Preferencias de interfaz
+              </span>
+              <p className="text-[var(--ms-text-muted)] text-[11px] leading-relaxed">
+                Recuerdan el modo oscuro/claro y el idioma preferido de la plataforma entre sesiones.
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              checked={preferencesChecked}
+              onChange={(e) => setPreferencesChecked(e.target.checked)}
+              className="mt-1 h-4 w-4 rounded text-blue-600 focus:ring-blue-500 cursor-pointer"
+            />
+          </label>
+
+          <label className="rounded-2xl ms-surface p-3.5 flex items-start justify-between gap-3 cursor-pointer">
+            <div className="space-y-0.5">
+              <span className="font-semibold text-[var(--ms-text)]">
+                Analítica y rendimiento opcional
+              </span>
+              <p className="text-[var(--ms-text-muted)] text-[11px] leading-relaxed">
+                Permite evaluar el rendimiento técnico y uso general sin identificadores
+                personales. <strong>No recopila perfiles publicitarios ni datos de asignaturas</strong>.
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              checked={analyticsChecked}
+              onChange={(e) => setAnalyticsChecked(e.target.checked)}
+              className="mt-1 h-4 w-4 rounded text-blue-600 focus:ring-blue-500 cursor-pointer"
+            />
+          </label>
         </div>
-      )}
+      </GlobalModal>
     </>
   );
 }

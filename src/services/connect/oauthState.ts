@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import type { Request } from 'express';
 
 export type OAuth3PProvider = 'spotify' | 'canva';
 
@@ -21,8 +22,34 @@ const globalOAuthStore = globalThis as typeof globalThis & {
 
 const pendingStates = (globalOAuthStore.__mystudentConnectPendingStates ??= new Map());
 
-export function getAppUrl(): string {
+export function getAppUrl(req?: Request): string {
+  if (req) {
+    const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'https').toString().split(',')[0].trim();
+    const host = (req.headers['x-forwarded-host'] || req.headers['host'] || '').toString().split(',')[0].trim();
+    if (host) {
+      let cleanHost = host;
+      if (cleanHost.includes('google.com/url')) {
+        try {
+          const u = new URL(`https://${cleanHost}`);
+          const q = u.searchParams.get('q');
+          if (q) cleanHost = new URL(q).host;
+        } catch {
+          // ignore
+        }
+      }
+      return `${proto}://${cleanHost}`;
+    }
+  }
   const raw = (process.env['APP_URL'] || 'http://localhost:3000').trim();
+  if (raw.includes('google.com/url')) {
+    try {
+      const u = new URL(raw);
+      const q = u.searchParams.get('q');
+      if (q) return q.replace(/\/+$/, '');
+    } catch {
+      // ignore
+    }
+  }
   return raw.replace(/\/+$/, '');
 }
 
@@ -39,15 +66,15 @@ export function isTrustedMutationOrigin(originHeader: string | undefined): boole
   }
 }
 
-export function getProviderRedirectUri(provider: OAuth3PProvider): string {
+export function getProviderRedirectUri(provider: OAuth3PProvider, req?: Request): string {
   if (provider === 'spotify') {
     const custom = (process.env['SPOTIFY_REDIRECT_URI'] || '').trim();
-    if (custom) return custom.replace(/\/+$/, '');
-    return `${getAppUrl()}/auth/callback/spotify`;
+    if (custom && !custom.includes('google.com/url')) return custom.replace(/\/+$/, '');
+    return `${getAppUrl(req)}/auth/callback/spotify`;
   }
   const custom = (process.env['CANVA_REDIRECT_URI'] || '').trim();
-  if (custom) return custom.replace(/\/+$/, '');
-  return `${getAppUrl()}/auth/callback/canva`;
+  if (custom && !custom.includes('google.com/url')) return custom.replace(/\/+$/, '');
+  return `${getAppUrl(req)}/auth/callback/canva`;
 }
 
 export function getCallbackUriDiagnostics() {

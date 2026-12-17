@@ -4,6 +4,8 @@ import { db } from '../db/index.ts';
 import {
   partyRoomPlayers,
   partyRooms,
+  qaRoomPlayers,
+  qaRooms,
   studyRoomMembers,
   studyRooms,
   studySessions,
@@ -19,6 +21,7 @@ const ALLOWED_KINDS = new Set([
   'STUDY_ROOM',
   'PARTY_MATCH',
   'HIDE_SEEK_MATCH',
+  'QUIZ_ARENA_MATCH',
   'STUDY_SESSION',
   'TIMER',
   'VOICE_AI',
@@ -45,7 +48,7 @@ router.get('/active', async (req: AuthRequest, res, next) => {
     const userId = req.profile!.id;
     const now = new Date();
 
-    const [persistedRows, openSessions, activeRoomMemberships, activePartyMemberships] = await Promise.all([
+    const [persistedRows, openSessions, activeRoomMemberships, activePartyMemberships, activeQuizArenaMemberships] = await Promise.all([
       db
         .select()
         .from(userActiveActivities)
@@ -109,6 +112,26 @@ router.get('/active', async (req: AuthRequest, res, next) => {
         )
         .orderBy(desc(partyRoomPlayers.lastSeenAt))
         .limit(3),
+      db
+        .select({
+          roomId: qaRooms.id,
+          code: qaRooms.code,
+          title: qaRooms.title,
+          mode: qaRooms.mode,
+          status: qaRooms.status,
+          lastSeenAt: qaRoomPlayers.lastSeenAt,
+        })
+        .from(qaRoomPlayers)
+        .innerJoin(qaRooms, eq(qaRoomPlayers.roomId, qaRooms.id))
+        .where(
+          and(
+            eq(qaRoomPlayers.userId, userId),
+            eq(qaRoomPlayers.status, 'ACTIVE'),
+            inArray(qaRooms.status, ['LOBBY', 'ACTIVE'])
+          )
+        )
+        .orderBy(desc(qaRoomPlayers.lastSeenAt))
+        .limit(3),
     ]);
 
     let activeStudySession: Record<string, unknown> | null = null;
@@ -138,13 +161,17 @@ router.get('/active', async (req: AuthRequest, res, next) => {
 
     const activeStudyRoomIds = new Set(activeRoomMemberships.map((r) => r.roomId));
     const activePartyRoomIds = new Set(activePartyMemberships.map((p) => p.roomId));
+    const activeQuizArenaRoomIds = new Set(activeQuizArenaMemberships.map((q) => q.roomId));
 
-    // Filter out persisted room/party records whose authoritative membership has already ended
+    // Filter out persisted room/party/quiz records whose authoritative membership has already ended
     const cleanedActivities = persistedRows.filter((row) => {
       if (row.kind === 'STUDY_ROOM' && row.resourceId && !activeStudyRoomIds.has(row.resourceId)) {
         return false;
       }
       if (row.kind === 'PARTY_MATCH' && row.resourceId && !activePartyRoomIds.has(row.resourceId)) {
+        return false;
+      }
+      if (row.kind === 'QUIZ_ARENA_MATCH' && row.resourceId && !activeQuizArenaRoomIds.has(row.resourceId)) {
         return false;
       }
       if (row.kind === 'STUDY_SESSION' && !activeStudySession) {
@@ -191,6 +218,14 @@ router.get('/active', async (req: AuthRequest, res, next) => {
           currentRound: p.currentRound,
           totalRounds: p.totalRounds,
           lastSeenAt: p.lastSeenAt.toISOString(),
+        })),
+        quizArenaRooms: activeQuizArenaMemberships.map((q) => ({
+          roomId: q.roomId,
+          code: q.code,
+          title: q.title,
+          mode: q.mode,
+          status: q.status,
+          lastSeenAt: q.lastSeenAt.toISOString(),
         })),
       },
     });
@@ -396,6 +431,7 @@ router.post('/logout-cleanup', async (req: AuthRequest, res, next) => {
             eq(userActiveActivities.userId, userId),
             inArray(userActiveActivities.kind, [
               'HIDE_SEEK_MATCH',
+              'QUIZ_ARENA_MATCH',
               'VOICE_AI',
               'VOICE_CALL',
               'AUDIO_PLAYER',

@@ -202,6 +202,15 @@ export async function ensureStructuralCatalogs() {
         conditionTarget: 3,
         xpReward: 90,
       },
+      {
+        slug: 'season-architect',
+        name: 'Arquitecto de Temporada',
+        description: 'Tu propuesta de temporada fue aprobada y convertida en una temporada oficial de MyStudent.',
+        icon: 'Crown',
+        conditionType: 'SEASON_PROPOSAL_CONVERTED',
+        conditionTarget: 1,
+        xpReward: 150,
+      },
     ];
 
     for (const def of achievementDefs) {
@@ -822,7 +831,7 @@ async function syncActiveSeasonForUser(
   }
 }
 
-export async function finalizeSeasonById(seasonId: string, actorId: string) {
+export async function finalizeSeasonById(seasonId: string, actorId?: string | null) {
   const result = await db.transaction(async (tx) => {
     const [season] = await tx.select().from(seasons).where(eq(seasons.id, seasonId)).limit(1);
     if (!season) throw new Error('Temporada no encontrada.');
@@ -920,13 +929,15 @@ export async function finalizeSeasonById(seasonId: string, actorId: string) {
       .where(eq(seasons.id, season.id))
       .returning();
 
-    await tx.insert(adminLogs).values({
-      actorId,
-      action: 'SEASON_FINALIZED',
-      targetType: 'SEASON',
-      targetId: season.id,
-      metadata: { participantsRewarded: standings.length },
-    });
+    if (actorId) {
+      await tx.insert(adminLogs).values({
+        actorId,
+        action: 'SEASON_FINALIZED',
+        targetType: 'SEASON',
+        targetId: season.id,
+        metadata: { participantsRewarded: standings.length },
+      });
+    }
 
     return { season: updatedSeason, notifiedIds, count: standings.length };
   });

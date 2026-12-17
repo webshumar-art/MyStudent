@@ -1,6 +1,15 @@
-import React, { useState } from 'react';
+import React, { useEffect, useId, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { History, Maximize2, Minimize2, Settings, Sparkles, X } from 'lucide-react';
 import { useVoiceMode } from '../VoiceProvider.tsx';
+import {
+  acquireBodyScrollLock,
+  ensurePortalRoot,
+  isTopMostModal,
+  registerModalInStack,
+  releaseBodyScrollLock,
+  unregisterModalFromStack,
+} from '../../components/ui/GlobalModalSystem.tsx';
 import { VoiceOrb } from './VoiceOrb.tsx';
 import { VoiceVisualizer } from './VoiceVisualizer.tsx';
 import { VoiceControls } from './VoiceControls.tsx';
@@ -62,6 +71,31 @@ export function VoiceModalBody() {
 
   const [tab, setTab] = useState<'chat' | 'history' | 'settings'>('chat');
   const [expandedFull, setExpandedFull] = useState(false);
+  const modalId = useId();
+
+  useEffect(() => {
+    registerModalInStack(modalId);
+    acquireBodyScrollLock();
+    const onKey = (e: KeyboardEvent) => {
+      if (!isTopMostModal(modalId)) return;
+      if (e.key === 'Escape') {
+        const popoverRoot = ensurePortalRoot('popover');
+        if (popoverRoot && popoverRoot.childElementCount > 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        closeVoiceModal();
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      unregisterModalFromStack(modalId);
+      releaseBodyScrollLock();
+    };
+  }, [modalId, closeVoiceModal]);
+
+  const portalRoot = ensurePortalRoot('modal');
+  if (!portalRoot) return null;
 
   const onGamesRoute = contextSnapshot.route === 'games';
   const surfaceClass = onGamesRoute
@@ -69,9 +103,9 @@ export function VoiceModalBody() {
     : 'ms-spotlight-glass';
   const backdropClass = onGamesRoute ? 'bg-slate-950/75' : 'bg-slate-950/55 backdrop-blur-xs';
 
-  return (
+  return createPortal(
     <div
-      className={`fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 ${backdropClass}`}
+      className={`fixed inset-0 z-[9100] flex items-end sm:items-center justify-center p-0 sm:p-4 ${backdropClass}`}
       role="dialog"
       aria-modal="true"
       aria-label="MyStudent Voice Mode"
@@ -242,6 +276,7 @@ export function VoiceModalBody() {
           )}
         </div>
       </div>
-    </div>
+    </div>,
+    portalRoot
   );
 }

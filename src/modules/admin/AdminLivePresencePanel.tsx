@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Activity,
   BellRing,
@@ -23,6 +24,14 @@ import { useGlobalRealtime } from '../../contexts/GlobalRealtimeContext.tsx';
 import { EmptyState } from '../../components/ui/EmptyState.tsx';
 import { LoadingState } from '../../components/ui/LoadingState.tsx';
 import { Avatar } from '../../components/ui/Avatar.tsx';
+import {
+  acquireBodyScrollLock,
+  ensurePortalRoot,
+  isTopMostModal,
+  registerModalInStack,
+  releaseBodyScrollLock,
+  unregisterModalFromStack,
+} from '../../components/ui/GlobalModalSystem.tsx';
 import { UserActivityHistoryModal } from './UserActivityHistoryView.tsx';
 
 export interface PresenceDirectoryUser {
@@ -222,10 +231,33 @@ export function LiveScreenInspectModal({
     ? activeInspectFrame.activity
     : targetUser.activity || 'Conectado';
   const activeRoomContext = frameMatches ? activeInspectFrame.roomContext : targetUser.roomContext;
+  const modalId = useId();
 
-  return (
+  useEffect(() => {
+    registerModalInStack(modalId);
+    acquireBodyScrollLock();
+    const onKey = (e: KeyboardEvent) => {
+      if (!isTopMostModal(modalId)) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      unregisterModalFromStack(modalId);
+      releaseBodyScrollLock();
+    };
+  }, [modalId, onClose]);
+
+  const portalRoot = ensurePortalRoot('modal');
+  if (!portalRoot) return null;
+
+  return createPortal(
     <div
-      className="fixed inset-0 z-[90] flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-2 sm:p-4"
+      className="fixed inset-0 z-[9120] flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-2 sm:p-4"
       role="dialog"
       aria-modal="true"
     >
@@ -681,7 +713,8 @@ export function LiveScreenInspectModal({
           </aside>
         </div>
       </div>
-    </div>
+    </div>,
+    portalRoot
   );
 }
 

@@ -19,6 +19,7 @@ import {
 } from '../../db/schema.ts';
 import { awardXpAndEvaluate } from '../gamification.ts';
 import { recordMissionProgress } from '../missions/MissionsService.ts';
+import { sanitizeSafeHttpOrAppUrl } from '../../lib/urlSafety.ts';
 
 function sanitizeText(raw: unknown, maxLen: number): string {
   return String(raw ?? '')
@@ -257,8 +258,9 @@ export async function resolveSharedOrPublicPortfolio(params: {
     }
     const [port] = await db.select().from(portfolios).where(eq(portfolios.id, link.portfolioId)).limit(1);
     if (!port) throw new Error('Portfolio no encontrado.');
-    if (port.visibility === 'PRIVATE' && port.userId !== params.requesterId && !params.isAdmin) {
-      throw new Error('Este portfolio es privado.');
+    const isOwner = port.userId === params.requesterId;
+    if (!isOwner && !params.isAdmin && (port.visibility === 'PRIVATE' || port.publicRestrictions)) {
+      throw new Error('Este portfolio es privado o está restringido.');
     }
     if (port.userId !== params.requesterId) {
       await db
@@ -364,7 +366,9 @@ export async function updatePortfolioSettings(
         ? { featuredSubjectsJson: payload.featuredSubjects.slice(0, 10).map((s) => sanitizeText(s, 50)).filter(Boolean) }
         : {}),
       ...(payload.headerTheme !== undefined ? { headerTheme: sanitizeText(payload.headerTheme, 40) || 'cobalt-glass' } : {}),
-      ...(payload.coverImageUrl !== undefined ? { coverImageUrl: payload.coverImageUrl ? String(payload.coverImageUrl).slice(0, 500) : null } : {}),
+      ...(payload.coverImageUrl !== undefined
+        ? { coverImageUrl: sanitizeSafeHttpOrAppUrl(payload.coverImageUrl, 500) }
+        : {}),
       visibility: requestedVis,
       ...(payload.showAchievements !== undefined ? { showAchievements: Boolean(payload.showAchievements) } : {}),
       ...(payload.showQuizzes !== undefined ? { showQuizzes: Boolean(payload.showQuizzes) } : {}),
@@ -405,6 +409,26 @@ export async function savePortfolioProject(
     ? String(payload.visibility || 'INHERIT')
     : 'INHERIT';
 
+  const cleanCoverUrl = sanitizeSafeHttpOrAppUrl(payload.coverImageUrl, 500);
+  const cleanAttachments = Array.isArray(payload.attachments)
+    ? payload.attachments
+        .slice(0, 8)
+        .map((a) => ({
+          name: sanitizeText(a?.name, 100) || 'Archivo',
+          url: sanitizeSafeHttpOrAppUrl(a?.url, 500) || '',
+        }))
+        .filter((a) => a.url.length > 0)
+    : undefined;
+  const cleanExternalLinks = Array.isArray(payload.externalLinks)
+    ? payload.externalLinks
+        .slice(0, 6)
+        .map((l) => ({
+          label: sanitizeText(l?.label, 60) || 'Enlace',
+          url: sanitizeSafeHttpOrAppUrl(l?.url, 500) || '',
+        }))
+        .filter((l) => l.url.length > 0)
+    : undefined;
+
   let saved;
   if (payload.id) {
     const [existing] = await db
@@ -422,9 +446,9 @@ export async function savePortfolioProject(
         subjectName: sanitizeText(payload.subjectName || 'General', 80) || 'General',
         status,
         visibility,
-        coverImageUrl: payload.coverImageUrl ? String(payload.coverImageUrl).slice(0, 500) : null,
-        attachmentUrlsJson: Array.isArray(payload.attachments) ? payload.attachments.slice(0, 8) : existing.attachmentUrlsJson,
-        externalLinksJson: Array.isArray(payload.externalLinks) ? payload.externalLinks.slice(0, 6) : existing.externalLinksJson,
+        ...(payload.coverImageUrl !== undefined ? { coverImageUrl: cleanCoverUrl } : {}),
+        attachmentUrlsJson: cleanAttachments ?? existing.attachmentUrlsJson,
+        externalLinksJson: cleanExternalLinks ?? existing.externalLinksJson,
         skillsJson: Array.isArray(payload.skills) ? payload.skills.slice(0, 10).map((s) => sanitizeText(s, 40)).filter(Boolean) : existing.skillsJson,
         isFeatured: payload.isFeatured !== undefined ? Boolean(payload.isFeatured) : existing.isFeatured,
         completedAt: status === 'COMPLETED' ? existing.completedAt || new Date() : null,
@@ -445,9 +469,9 @@ export async function savePortfolioProject(
         subjectName: sanitizeText(payload.subjectName || 'General', 80) || 'General',
         status,
         visibility,
-        coverImageUrl: payload.coverImageUrl ? String(payload.coverImageUrl).slice(0, 500) : null,
-        attachmentUrlsJson: Array.isArray(payload.attachments) ? payload.attachments.slice(0, 8) : [],
-        externalLinksJson: Array.isArray(payload.externalLinks) ? payload.externalLinks.slice(0, 6) : [],
+        coverImageUrl: cleanCoverUrl,
+        attachmentUrlsJson: cleanAttachments || [],
+        externalLinksJson: cleanExternalLinks || [],
         skillsJson: Array.isArray(payload.skills) ? payload.skills.slice(0, 10).map((s) => sanitizeText(s, 40)).filter(Boolean) : [],
         isFeatured: Boolean(payload.isFeatured),
         completedAt: status === 'COMPLETED' ? new Date() : null,
@@ -507,10 +531,10 @@ export async function addPortfolioItem(
       title,
       description: sanitizeText(payload.description || '', 600),
       subjectName: sanitizeText(payload.subjectName || 'General', 80) || 'General',
-      fileUrl: payload.fileUrl ? String(payload.fileUrl).slice(0, 500) : null,
+      fileUrl: sanitizeSafeHttpOrAppUrl(payload.fileUrl, 500),
       fileName: payload.fileName ? sanitizeText(payload.fileName, 140) : null,
       refId: payload.refId || null,
-      externalUrl: payload.externalUrl ? String(payload.externalUrl).slice(0, 500) : null,
+      externalUrl: sanitizeSafeHttpOrAppUrl(payload.externalUrl, 500),
       visibility: ['INHERIT', 'PRIVATE', 'PUBLIC'].includes(String(payload.visibility || 'INHERIT'))
         ? String(payload.visibility || 'INHERIT')
         : 'INHERIT',

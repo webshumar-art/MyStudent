@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Bell, Check, Trash2, X } from 'lucide-react';
+import { Bell, Check, Trash2 } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
 import { useAuth } from '../../contexts/AuthContext.tsx';
 import { useToast } from '../../contexts/ToastContext.tsx';
 import { EmptyState } from '../../components/ui/EmptyState.tsx';
 import { Button, SegmentedControl } from '../../components/ui/FormControls.tsx';
+import { GlobalModal } from '../../components/ui/GlobalModalSystem.tsx';
 import type { AnyAppRoute, NotificationItem } from '../../types/mystudent.ts';
 
 interface NotificationsDrawerProps {
@@ -87,8 +88,6 @@ export function NotificationsDrawer({
     }
   };
 
-  if (!open) return null;
-
   const routeFromLink = (
     linkPath: string | null
   ): { route: AnyAppRoute; subTab?: string } | null => {
@@ -141,137 +140,126 @@ export function NotificationsDrawer({
   const visibleItems = filterMode === 'unread' ? items.filter((n) => !n.isRead) : items;
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex justify-end bg-slate-950/45 backdrop-blur-sm"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+    <GlobalModal
+      open={open}
+      onClose={onClose}
+      variant="drawer-right"
+      icon={<Bell className="w-4 h-4" />}
+      title="Notificaciones"
+      subtitle={`${items.filter((n) => !n.isRead).length} sin leer`}
+      headerActions={
+        <div className="flex items-center gap-2">
+          {items.some((n) => !n.isRead) && (
+            <button
+              type="button"
+              onClick={markAllRead}
+              className="text-xs font-semibold text-[var(--ms-electric)] hover:underline whitespace-nowrap"
+            >
+              Marcar todas leídas
+            </button>
+          )}
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => {
+              onClose();
+              window.dispatchEvent(
+                new CustomEvent('mystudent:open-settings', { detail: { tab: 'notifications' } })
+              );
+            }}
+          >
+            Preferencias
+          </Button>
+        </div>
+      }
+      contentClassName="space-y-3"
     >
-      <aside className="w-full max-w-md ms-spotlight-glass border-l border-[var(--ms-border)] h-full flex flex-col">
-        <div className="border-b border-[var(--ms-border-subtle)] px-5 py-4 space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="text-base font-bold text-[var(--ms-text)]">Notificaciones</h2>
-            <div className="flex items-center gap-2">
-              {items.some((n) => !n.isRead) && (
+      <SegmentedControl<'all' | 'unread'>
+        size="sm"
+        value={filterMode}
+        onChange={setFilterMode}
+        className="w-full grid grid-cols-2"
+        options={[
+          { value: 'all', label: `Todas (${items.length})` },
+          {
+            value: 'unread',
+            label: `Sin leer (${items.filter((n) => !n.isRead).length})`,
+          },
+        ]}
+      />
+
+      <div className="space-y-2.5">
+        {loading && items.length === 0 ? (
+          <p className="text-sm text-[var(--ms-text-muted)] text-center py-8">
+            Cargando notificaciones...
+          </p>
+        ) : visibleItems.length === 0 ? (
+          <EmptyState
+            icon={<Bell className="w-5 h-5" />}
+            title={filterMode === 'unread' ? 'Sin notificaciones pendientes' : 'Sin notificaciones'}
+            description="Aquí aparecerán solicitudes de amistad, mensajes, invitaciones y logros."
+          />
+        ) : (
+          visibleItems.map((n) => (
+            <div
+              key={n.id}
+              className={`rounded-2xl border p-3.5 transition-colors ${
+                n.isRead
+                  ? 'ms-surface border-[var(--ms-border-subtle)]'
+                  : 'border-[rgba(var(--ms-accent-rgb),0.45)] bg-[rgba(var(--ms-accent-rgb),0.08)]'
+              }`}
+            >
+              <div className="flex items-start justify-between gap-2">
                 <button
                   type="button"
-                  onClick={markAllRead}
-                  className="text-xs font-semibold text-[var(--ms-electric)] hover:underline whitespace-nowrap"
+                  onClick={() => {
+                    if (!n.isRead) markRead(n.id);
+                    const dest = routeFromLink(n.linkPath);
+                    if (dest) {
+                      onNavigate(dest.route, dest.subTab);
+                      onClose();
+                    }
+                  }}
+                  className="text-left flex-1 min-w-0"
                 >
-                  Marcar todas leídas
+                  <p className="text-sm font-semibold text-[var(--ms-text)]">
+                    {n.title}
+                  </p>
+                  <p className="mt-0.5 text-xs text-[var(--ms-text-muted)]">{n.body}</p>
+                  <p className="mt-1 text-[11px] text-[var(--ms-text-muted)]/80 tabular-nums">
+                    {new Date(n.createdAt).toLocaleString('es-ES', {
+                      day: '2-digit',
+                      month: 'short',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })}
+                  </p>
                 </button>
-              )}
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => {
-                  onClose();
-                  window.dispatchEvent(
-                    new CustomEvent('mystudent:open-settings', { detail: { tab: 'notifications' } })
-                  );
-                }}
-              >
-                Preferencias
-              </Button>
-              <Button
-                variant="icon"
-                size="sm"
-                onClick={onClose}
-                aria-label="Cerrar notificaciones"
-              >
-                <X className="w-4 h-4" />
-              </Button>
-            </div>
-          </div>
-
-          <SegmentedControl<'all' | 'unread'>
-            size="sm"
-            value={filterMode}
-            onChange={setFilterMode}
-            className="w-full grid grid-cols-2"
-            options={[
-              { value: 'all', label: `Todas (${items.length})` },
-              {
-                value: 'unread',
-                label: `Sin leer (${items.filter((n) => !n.isRead).length})`,
-              },
-            ]}
-          />
-        </div>
-
-        <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
-          {loading && items.length === 0 ? (
-            <p className="text-sm text-[var(--ms-text-muted)] text-center py-8">
-              Cargando notificaciones...
-            </p>
-          ) : visibleItems.length === 0 ? (
-            <EmptyState
-              icon={<Bell className="w-5 h-5" />}
-              title={filterMode === 'unread' ? 'Sin notificaciones pendientes' : 'Sin notificaciones'}
-              description="Aquí aparecerán solicitudes de amistad, mensajes, invitaciones y logros."
-            />
-          ) : (
-            visibleItems.map((n) => (
-              <div
-                key={n.id}
-                className={`rounded-2xl border p-3.5 transition-colors ${
-                  n.isRead
-                    ? 'ms-surface border-[var(--ms-border-subtle)]'
-                    : 'border-[rgba(var(--ms-accent-rgb),0.45)] bg-[rgba(var(--ms-accent-rgb),0.08)]'
-                }`}
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (!n.isRead) markRead(n.id);
-                      const dest = routeFromLink(n.linkPath);
-                      if (dest) {
-                        onNavigate(dest.route, dest.subTab);
-                        onClose();
-                      }
-                    }}
-                    className="text-left flex-1 min-w-0"
-                  >
-                    <p className="text-sm font-semibold text-[var(--ms-text)]">
-                      {n.title}
-                    </p>
-                    <p className="mt-0.5 text-xs text-[var(--ms-text-muted)]">{n.body}</p>
-                    <p className="mt-1 text-[11px] text-[var(--ms-text-muted)]/80 tabular-nums">
-                      {new Date(n.createdAt).toLocaleString('es-ES', {
-                        day: '2-digit',
-                        month: 'short',
-                        hour: '2-digit',
-                        minute: '2-digit',
-                      })}
-                    </p>
-                  </button>
-                  <div className="flex items-center gap-1 shrink-0">
-                    {!n.isRead && (
-                      <button
-                        type="button"
-                        onClick={() => markRead(n.id)}
-                        title="Marcar como leída"
-                        className="rounded-lg p-1 text-[var(--ms-electric)] hover:bg-[rgba(var(--ms-accent-rgb),0.14)]"
-                      >
-                        <Check className="w-3.5 h-3.5" />
-                      </button>
-                    )}
+                <div className="flex items-center gap-1 shrink-0">
+                  {!n.isRead && (
                     <button
                       type="button"
-                      onClick={() => deleteNotif(n.id)}
-                      title="Eliminar"
-                      className="rounded-lg p-1 text-[var(--ms-text-muted)] hover:text-rose-600 hover:bg-rose-500/10"
+                      onClick={() => markRead(n.id)}
+                      title="Marcar como leída"
+                      className="rounded-lg p-1 text-[var(--ms-electric)] hover:bg-[rgba(var(--ms-accent-rgb),0.14)]"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
+                      <Check className="w-3.5 h-3.5" />
                     </button>
-                  </div>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => deleteNotif(n.id)}
+                    title="Eliminar"
+                    className="rounded-lg p-1 text-[var(--ms-text-muted)] hover:text-rose-600 hover:bg-rose-500/10"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
                 </div>
               </div>
-            ))
-          )}
-        </div>
-      </aside>
-    </div>
+            </div>
+          ))
+        )}
+      </div>
+    </GlobalModal>
   );
 }

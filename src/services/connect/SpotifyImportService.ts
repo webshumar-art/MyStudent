@@ -35,16 +35,17 @@ interface SpotifyTrackApiItem {
   } | null;
 }
 
-export function buildSpotifyAuthorizeUrl(state: string): string {
+export function buildSpotifyAuthorizeUrl(state: string, customRedirectUri?: string): string {
   const clientId = (process.env['SPOTIFY_CLIENT_ID'] || '').trim();
   if (!clientId) {
     throw new Error('Falta configurar SPOTIFY_CLIENT_ID en las variables del servidor.');
   }
+  const redirectUri = customRedirectUri || getProviderRedirectUri('spotify');
   const params = new URLSearchParams({
     response_type: 'code',
     client_id: clientId,
     scope: SPOTIFY_SCOPES,
-    redirect_uri: getProviderRedirectUri('spotify'),
+    redirect_uri: redirectUri,
     state,
     show_dialog: 'true',
   });

@@ -8,6 +8,11 @@ import {
   Search,
   X,
 } from 'lucide-react';
+import {
+  FloatingPopoverPortal,
+  PORTAL_BASE_ZINDEX,
+  useFloatingPopoverPosition,
+} from './PortalLayer.tsx';
 
 // ==================== BUTTON ====================
 export type ButtonVariant =
@@ -352,21 +357,34 @@ export function Select({
 }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
   const selected = options.find((o) => o.value === value);
+  const coords = useFloatingPopoverPosition(open, triggerRef, { matchAnchorWidth: true, minWidth: 180 });
 
   useEffect(() => {
     if (!open) return;
     const onPointerDown = (e: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(e.target as Node)) setOpen(false);
+      const target = e.target as Node;
+      if (
+        rootRef.current &&
+        !rootRef.current.contains(target) &&
+        (!popoverRef.current || !popoverRef.current.contains(target))
+      ) {
+        setOpen(false);
+      }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setOpen(false);
+      }
     };
     document.addEventListener('mousedown', onPointerDown);
-    document.addEventListener('keydown', onKeyDown);
+    document.addEventListener('keydown', onKeyDown, true);
     return () => {
       document.removeEventListener('mousedown', onPointerDown);
-      document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('keydown', onKeyDown, true);
     };
   }, [open]);
 
@@ -391,6 +409,7 @@ export function Select({
       )}
 
       <button
+        ref={triggerRef}
         type="button"
         disabled={disabled}
         aria-haspopup="listbox"
@@ -421,56 +440,68 @@ export function Select({
         />
       </button>
 
-      {open && (
-        <div
-          role="listbox"
-          className="absolute left-0 right-0 z-50 mt-1.5 max-h-64 overflow-y-auto ms-spotlight-glass rounded-2xl p-1.5 space-y-1"
-        >
-          {groups.map(([groupName, items]) => (
-            <div key={groupName || '_default'}>
-              {groupName && (
-                <div className="px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-[var(--ms-text-muted)]">
-                  {groupName}
-                </div>
-              )}
-              {items.map((opt) => {
-                const isSelected = opt.value === value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    disabled={opt.disabled}
-                    role="option"
-                    aria-selected={isSelected}
-                    onClick={() => {
-                      onChange(opt.value);
-                      setOpen(false);
-                    }}
-                    className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-left text-xs transition-colors disabled:opacity-45 ${
-                      isSelected
-                        ? 'bg-[rgba(var(--ms-accent-rgb),0.14)] text-[var(--ms-electric)] font-semibold'
-                        : 'text-[var(--ms-text)] hover:bg-[rgba(var(--ms-accent-rgb),0.07)]'
-                    }`}
-                  >
-                    <span className="flex items-center gap-2 min-w-0">
-                      {opt.icon && <span className="shrink-0">{opt.icon}</span>}
-                      <span className="min-w-0">
-                        <span className="block truncate">{opt.label}</span>
-                        {opt.description && (
-                          <span className="block text-[11px] text-[var(--ms-text-muted)] truncate">
-                            {opt.description}
-                          </span>
-                        )}
+      <FloatingPopoverPortal open={open && Boolean(coords)}>
+        {coords && (
+          <div
+            ref={popoverRef}
+            role="listbox"
+            style={{
+              position: 'fixed',
+              zIndex: PORTAL_BASE_ZINDEX.popover,
+              left: `${coords.left}px`,
+              width: `${coords.width}px`,
+              top: coords.placement === 'bottom' ? `${coords.top}px` : undefined,
+              bottom:
+                coords.placement === 'top' ? `${window.innerHeight - coords.top}px` : undefined,
+            }}
+            className="max-h-64 overflow-y-auto overscroll-contain ms-spotlight-glass rounded-2xl p-1.5 space-y-1 shadow-2xl"
+          >
+            {groups.map(([groupName, items]) => (
+              <div key={groupName || '_default'}>
+                {groupName && (
+                  <div className="px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-[var(--ms-text-muted)]">
+                    {groupName}
+                  </div>
+                )}
+                {items.map((opt) => {
+                  const isSelected = opt.value === value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      disabled={opt.disabled}
+                      role="option"
+                      aria-selected={isSelected}
+                      onClick={() => {
+                        onChange(opt.value);
+                        setOpen(false);
+                      }}
+                      className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-left text-xs transition-colors disabled:opacity-45 ${
+                        isSelected
+                          ? 'bg-[rgba(var(--ms-accent-rgb),0.14)] text-[var(--ms-electric)] font-semibold'
+                          : 'text-[var(--ms-text)] hover:bg-[rgba(var(--ms-accent-rgb),0.07)]'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        {opt.icon && <span className="shrink-0">{opt.icon}</span>}
+                        <span className="min-w-0">
+                          <span className="block truncate">{opt.label}</span>
+                          {opt.description && (
+                            <span className="block text-[11px] text-[var(--ms-text-muted)] truncate">
+                              {opt.description}
+                            </span>
+                          )}
+                        </span>
                       </span>
-                    </span>
-                    {isSelected && <Check className="w-3.5 h-3.5 shrink-0 text-[var(--ms-electric)]" />}
-                  </button>
-                );
-              })}
-            </div>
-          ))}
-        </div>
-      )}
+                      {isSelected && <Check className="w-3.5 h-3.5 shrink-0 text-[var(--ms-electric)]" />}
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
+          </div>
+        )}
+      </FloatingPopoverPortal>
 
       {error ? (
         <p className="text-xs font-medium text-rose-600 dark:text-rose-400">{error}</p>
@@ -505,15 +536,35 @@ export function Combobox({
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
   const selected = options.find((o) => o.value === value);
+  const coords = useFloatingPopoverPosition(open, triggerRef, { matchAnchorWidth: true, minWidth: 220 });
 
   useEffect(() => {
     if (!open) return;
     const onPointerDown = (e: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(e.target as Node)) setOpen(false);
+      const target = e.target as Node;
+      if (
+        rootRef.current &&
+        !rootRef.current.contains(target) &&
+        (!popoverRef.current || !popoverRef.current.contains(target))
+      ) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setOpen(false);
+      }
     };
     document.addEventListener('mousedown', onPointerDown);
-    return () => document.removeEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown, true);
+    };
   }, [open]);
 
   const filtered = useMemo(() => {
@@ -530,6 +581,7 @@ export function Combobox({
     <div ref={rootRef} className={`relative space-y-1.5 ${className}`}>
       {label && <label className="block text-xs font-semibold text-[var(--ms-text)]">{label}</label>}
       <button
+        ref={triggerRef}
         type="button"
         disabled={disabled}
         onClick={() => setOpen((o) => !o)}
@@ -541,45 +593,59 @@ export function Combobox({
         <ChevronDown className={`w-4 h-4 text-[var(--ms-text-muted)] transition-transform ${open ? 'rotate-180' : ''}`} />
       </button>
 
-      {open && (
-        <div className="absolute left-0 right-0 z-50 mt-1.5 ms-spotlight-glass rounded-2xl p-2 space-y-2">
-          <SearchInput
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            onClear={() => setQuery('')}
-            placeholder={searchPlaceholder}
-            autoFocus
-          />
-          <div className="max-h-52 overflow-y-auto space-y-0.5">
-            {filtered.length === 0 ? (
-              <p className="px-3 py-3 text-xs text-center text-[var(--ms-text-muted)]">{emptyText}</p>
-            ) : (
-              filtered.map((opt) => {
-                const active = opt.value === value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={() => {
-                      onChange(opt.value);
-                      setOpen(false);
-                      setQuery('');
-                    }}
-                    className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-left text-xs ${
-                      active
-                        ? 'bg-[rgba(var(--ms-accent-rgb),0.14)] text-[var(--ms-electric)] font-semibold'
-                        : 'text-[var(--ms-text)] hover:bg-[rgba(var(--ms-accent-rgb),0.07)]'
-                    }`}
-                  >
-                    <span className="truncate">{opt.label}</span>
-                    {active && <Check className="w-3.5 h-3.5 shrink-0" />}
-                  </button>
-                );
-              })
-            )}
+      <FloatingPopoverPortal open={open && Boolean(coords)}>
+        {coords && (
+          <div
+            ref={popoverRef}
+            style={{
+              position: 'fixed',
+              zIndex: PORTAL_BASE_ZINDEX.popover,
+              left: `${coords.left}px`,
+              width: `${coords.width}px`,
+              top: coords.placement === 'bottom' ? `${coords.top}px` : undefined,
+              bottom:
+                coords.placement === 'top' ? `${window.innerHeight - coords.top}px` : undefined,
+            }}
+            className="ms-spotlight-glass rounded-2xl p-2 space-y-2 shadow-2xl"
+          >
+            <SearchInput
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onClear={() => setQuery('')}
+              placeholder={searchPlaceholder}
+              autoFocus
+            />
+            <div className="max-h-52 overflow-y-auto overscroll-contain space-y-0.5">
+              {filtered.length === 0 ? (
+                <p className="px-3 py-3 text-xs text-center text-[var(--ms-text-muted)]">{emptyText}</p>
+              ) : (
+                filtered.map((opt) => {
+                  const active = opt.value === value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => {
+                        onChange(opt.value);
+                        setOpen(false);
+                        setQuery('');
+                      }}
+                      className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-left text-xs ${
+                        active
+                          ? 'bg-[rgba(var(--ms-accent-rgb),0.14)] text-[var(--ms-electric)] font-semibold'
+                          : 'text-[var(--ms-text)] hover:bg-[rgba(var(--ms-accent-rgb),0.07)]'
+                      }`}
+                    >
+                      <span className="truncate">{opt.label}</span>
+                      {active && <Check className="w-3.5 h-3.5 shrink-0" />}
+                    </button>
+                  );
+                })
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        )}
+      </FloatingPopoverPortal>
     </div>
   );
 }
@@ -601,14 +667,34 @@ export function MultiSelect({
 }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
+  const coords = useFloatingPopoverPosition(open, triggerRef, { matchAnchorWidth: true, minWidth: 200 });
 
   useEffect(() => {
     if (!open) return;
     const onPointerDown = (e: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(e.target as Node)) setOpen(false);
+      const target = e.target as Node;
+      if (
+        rootRef.current &&
+        !rootRef.current.contains(target) &&
+        (!popoverRef.current || !popoverRef.current.contains(target))
+      ) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setOpen(false);
+      }
     };
     document.addEventListener('mousedown', onPointerDown);
-    return () => document.removeEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown, true);
+    };
   }, [open]);
 
   const toggle = (val: string) => {
@@ -622,6 +708,7 @@ export function MultiSelect({
     <div ref={rootRef} className={`relative space-y-1.5 ${className}`}>
       {label && <label className="block text-xs font-semibold text-[var(--ms-text)]">{label}</label>}
       <button
+        ref={triggerRef}
         type="button"
         onClick={() => setOpen((o) => !o)}
         className="w-full flex items-center justify-between gap-2 ms-surface-inset rounded-[var(--ms-radius-control)] px-3.5 py-2.5 text-sm text-left"
@@ -638,36 +725,50 @@ export function MultiSelect({
         <ChevronDown className={`w-4 h-4 text-[var(--ms-text-muted)] shrink-0 transition-transform ${open ? 'rotate-180' : ''}`} />
       </button>
 
-      {open && (
-        <div className="absolute left-0 right-0 z-50 mt-1.5 max-h-60 overflow-y-auto ms-spotlight-glass rounded-2xl p-1.5 space-y-0.5">
-          {options.map((opt) => {
-            const checked = values.includes(opt.value);
-            return (
-              <button
-                key={opt.value}
-                type="button"
-                onClick={() => toggle(opt.value)}
-                className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-left text-xs ${
-                  checked
-                    ? 'bg-[rgba(var(--ms-accent-rgb),0.12)] text-[var(--ms-electric)] font-semibold'
-                    : 'text-[var(--ms-text)] hover:bg-[rgba(var(--ms-accent-rgb),0.06)]'
-                }`}
-              >
-                <span
-                  className={`w-4 h-4 rounded-md border flex items-center justify-center shrink-0 ${
+      <FloatingPopoverPortal open={open && Boolean(coords)}>
+        {coords && (
+          <div
+            ref={popoverRef}
+            style={{
+              position: 'fixed',
+              zIndex: PORTAL_BASE_ZINDEX.popover,
+              left: `${coords.left}px`,
+              width: `${coords.width}px`,
+              top: coords.placement === 'bottom' ? `${coords.top}px` : undefined,
+              bottom:
+                coords.placement === 'top' ? `${window.innerHeight - coords.top}px` : undefined,
+            }}
+            className="max-h-60 overflow-y-auto overscroll-contain ms-spotlight-glass rounded-2xl p-1.5 space-y-0.5 shadow-2xl"
+          >
+            {options.map((opt) => {
+              const checked = values.includes(opt.value);
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => toggle(opt.value)}
+                  className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-left text-xs ${
                     checked
-                      ? 'bg-[var(--ms-electric)] border-[var(--ms-electric)] text-white'
-                      : 'border-[var(--ms-border)]'
+                      ? 'bg-[rgba(var(--ms-accent-rgb),0.12)] text-[var(--ms-electric)] font-semibold'
+                      : 'text-[var(--ms-text)] hover:bg-[rgba(var(--ms-accent-rgb),0.06)]'
                   }`}
                 >
-                  {checked && <Check className="w-3 h-3" />}
-                </span>
-                <span className="truncate">{opt.label}</span>
-              </button>
-            );
-          })}
-        </div>
-      )}
+                  <span
+                    className={`w-4 h-4 rounded-md border flex items-center justify-center shrink-0 ${
+                      checked
+                        ? 'bg-[var(--ms-electric)] border-[var(--ms-electric)] text-white'
+                        : 'border-[var(--ms-border)]'
+                    }`}
+                  >
+                    {checked && <Check className="w-3 h-3" />}
+                  </span>
+                  <span className="truncate">{opt.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </FloatingPopoverPortal>
     </div>
   );
 }

@@ -197,6 +197,10 @@ export interface FullPlatformSettings {
     maxInvitesPerDay: number;
     maxGroupMembers: number;
   };
+  quizArenaConfig?: {
+    nicknameMinLength: number;
+    nicknameMaxLength: number;
+  };
 }
 
 export interface SeasonRow {
@@ -1618,6 +1622,51 @@ export function SettingsControlPanel({
                 }
               />
             </label>
+
+            <div className="pt-2 grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                  Quiz Arena: long. mín. apodo
+                </label>
+                <input
+                  type="number"
+                  min={2}
+                  max={8}
+                  value={draft.quizArenaConfig?.nicknameMinLength ?? 2}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      quizArenaConfig: {
+                        nicknameMinLength: Number(e.target.value) || 2,
+                        nicknameMaxLength: draft.quizArenaConfig?.nicknameMaxLength ?? 18,
+                      },
+                    })
+                  }
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                  Quiz Arena: long. máx. apodo
+                </label>
+                <input
+                  type="number"
+                  min={4}
+                  max={30}
+                  value={draft.quizArenaConfig?.nicknameMaxLength ?? 18}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      quizArenaConfig: {
+                        nicknameMinLength: draft.quizArenaConfig?.nicknameMinLength ?? 2,
+                        nicknameMaxLength: Number(e.target.value) || 18,
+                      },
+                    })
+                  }
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 tabular-nums"
+                />
+              </div>
+            </div>
           </div>
 
           <div className="pt-2">

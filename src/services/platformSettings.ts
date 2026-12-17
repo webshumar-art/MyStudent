@@ -79,6 +79,10 @@ export interface PlatformSettingsShape {
     maxInvitesPerDay: number;
     maxGroupMembers: number;
   };
+  quizArenaConfig: {
+    nicknameMinLength: number;
+    nicknameMaxLength: number;
+  };
 }
 
 export const DEFAULT_PLATFORM_SETTINGS: PlatformSettingsShape = {
@@ -157,6 +161,10 @@ export const DEFAULT_PLATFORM_SETTINGS: PlatformSettingsShape = {
     maxInvitesPerDay: 25,
     maxGroupMembers: 150,
   },
+  quizArenaConfig: {
+    nicknameMinLength: 2,
+    nicknameMaxLength: 18,
+  },
 };
 
 export function sanitizeSafeUrl(raw: unknown): string {
@@ -216,6 +224,10 @@ export function mergePlatformSettings(
     unknown
   >;
   const rawLimits = ((val.operationalLimits as Record<string, unknown>) || {}) as Record<
+    string,
+    unknown
+  >;
+  const rawQuizArena = ((val.quizArenaConfig as Record<string, unknown>) || {}) as Record<
     string,
     unknown
   >;
@@ -376,6 +388,32 @@ export function mergePlatformSettings(
         )
       ),
     },
+    quizArenaConfig: (() => {
+      const minLen = Math.min(
+        8,
+        Math.max(
+          2,
+          Number(
+            rawQuizArena.nicknameMinLength ??
+              DEFAULT_PLATFORM_SETTINGS.quizArenaConfig.nicknameMinLength
+          ) || 2
+        )
+      );
+      const maxLen = Math.min(
+        30,
+        Math.max(
+          minLen + 2,
+          Number(
+            rawQuizArena.nicknameMaxLength ??
+              DEFAULT_PLATFORM_SETTINGS.quizArenaConfig.nicknameMaxLength
+          ) || 18
+        )
+      );
+      return {
+        nicknameMinLength: minLen,
+        nicknameMaxLength: maxLen,
+      };
+    })(),
   };
 }
 

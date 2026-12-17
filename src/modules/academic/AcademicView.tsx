@@ -34,6 +34,10 @@ import { apiFetch, uploadFileToServer } from '../../lib/api.ts';
 import { useAuth } from '../../contexts/AuthContext.tsx';
 import { useToast } from '../../contexts/ToastContext.tsx';
 import { Modal } from '../../components/ui/Modal.tsx';
+import {
+  ModalFormField,
+  ModalOptionCard,
+} from '../../components/ui/GlobalModalSystem.tsx';
 import { EmptyState } from '../../components/ui/EmptyState.tsx';
 import { LoadingState } from '../../components/ui/LoadingState.tsx';
 import { Select } from '../../components/ui/FormControls.tsx';
@@ -2816,7 +2820,11 @@ export function AcademicView({
       <Modal
         open={subjectModal.open}
         onClose={() => setSubjectModal({ open: false, editing: null })}
+        eyebrow="Académico · Asignaturas"
         title={subjectModal.editing ? 'Editar asignatura' : 'Nueva asignatura'}
+        subtitle="Define el nombre, color identificador, docente y temario base."
+        icon={<BookOpen className="w-5 h-5" />}
+        isDirty={Boolean(subjName.trim() || subjDesc.trim() || subjTopics.length > 0)}
       >
         <form onSubmit={submitSubject} className="space-y-4">
           <div>
@@ -3034,7 +3042,12 @@ export function AcademicView({
       <Modal
         open={taskModal.open}
         onClose={() => setTaskModal({ open: false, editing: null })}
+        eyebrow="Planificador · Tareas"
         title={taskModal.editing ? 'Editar tarea' : 'Nueva tarea'}
+        subtitle="Organiza entrega, prioridad y subtareas para seguir tu progreso."
+        icon={<CheckSquare className="w-5 h-5" />}
+        maxWidthClass="max-w-xl"
+        isDirty={Boolean(taskTitle.trim() || taskDesc.trim() || taskSubtasks.length > 0)}
       >
         <form onSubmit={submitTask} className="space-y-4">
           <div>
@@ -3094,17 +3107,24 @@ export function AcademicView({
               </div>
             </div>
           )}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <Select
-              label="Prioridad"
-              value={taskPriority}
-              onChange={(val) => setTaskPriority(val as 'LOW' | 'MEDIUM' | 'HIGH')}
-              options={[
-                { value: 'LOW', label: 'Baja' },
-                { value: 'MEDIUM', label: 'Media' },
-                { value: 'HIGH', label: 'Alta' },
-              ]}
-            />
+          <div className="space-y-3">
+            <ModalFormField label="Prioridad">
+              <div className="grid grid-cols-3 gap-2">
+                {[
+                  { id: 'LOW', label: 'Baja', desc: 'Sin urgencia' },
+                  { id: 'MEDIUM', label: 'Media', desc: 'Planificada' },
+                  { id: 'HIGH', label: 'Alta', desc: 'Prioritaria' },
+                ].map((opt) => (
+                  <ModalOptionCard
+                    key={opt.id}
+                    selected={taskPriority === opt.id}
+                    onClick={() => setTaskPriority(opt.id as 'LOW' | 'MEDIUM' | 'HIGH')}
+                    title={opt.label}
+                    description={opt.desc}
+                  />
+                ))}
+              </div>
+            </ModalFormField>
             <Select
               label="Estado"
               value={taskStatus}
@@ -3222,7 +3242,12 @@ export function AcademicView({
       <Modal
         open={examModal.open}
         onClose={() => setExamModal({ open: false, editing: null })}
+        eyebrow="Académico · Evaluaciones"
         title={examModal.editing ? 'Editar examen' : 'Nuevo examen'}
+        subtitle="Vincula horario, temario y estado de preparación en un solo lugar."
+        icon={<GraduationCap className="w-5 h-5" />}
+        maxWidthClass="max-w-xl"
+        isDirty={Boolean(examTitle.trim() || examSyllabus.trim() || examTopics.length > 0)}
       >
         <form onSubmit={submitExam} className="space-y-4">
           <div>
@@ -3446,8 +3471,12 @@ export function AcademicView({
       <Modal
         open={noteModal.open}
         onClose={() => setNoteModal({ open: false, editing: null })}
+        eyebrow="Biblioteca de estudio"
         title={noteModal.editing ? 'Editar apunte' : 'Nuevo apunte'}
+        subtitle="Redacta resúmenes, fórmulas o adjunta material clave de clase."
+        icon={<FileText className="w-5 h-5" />}
         maxWidthClass="max-w-2xl"
+        isDirty={Boolean(noteTitle.trim() || noteContent.trim() || noteSummary.trim())}
       >
         <form onSubmit={submitNote} className="space-y-4">
           <div>
@@ -3553,7 +3582,16 @@ export function AcademicView({
         </form>
       </Modal>
 
-      <Modal open={gradeModal} onClose={() => setGradeModal(false)} title="Registrar calificación">
+      <Modal
+        open={gradeModal}
+        onClose={() => setGradeModal(false)}
+        eyebrow="Académico · Calificaciones"
+        title="Registrar calificación"
+        subtitle="Calcula tu media ponderada y decide su visibilidad familiar."
+        icon={<Award className="w-5 h-5" />}
+        maxWidthClass="max-w-xl"
+        isDirty={Boolean(gradeName.trim() || gradeScore || gradeComment.trim())}
+      >
         <form onSubmit={submitGrade} className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <Select

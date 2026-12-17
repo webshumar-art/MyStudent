@@ -1,52 +1,55 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Award,
-  Calendar,
   Check,
-  CheckCircle2,
   Clock,
-  Flame,
   Gift,
-  HelpCircle,
-  RefreshCw,
+  History,
   Sparkles,
   Target,
-  Trophy,
-  Zap,
 } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
-import { useAuth } from '../../contexts/AuthContext.tsx';
 import { useToast } from '../../contexts/ToastContext.tsx';
 
 interface DynamicMission {
   id: string;
-  code: string;
+  slug: string;
   title: string;
   description: string;
-  category: 'DAILY' | 'WEEKLY' | 'SPECIAL' | 'SEASONAL' | 'EVENT' | 'QUIZ_ARENA' | 'ACADEMIC';
-  frequency: 'DAILY' | 'WEEKLY' | 'SPECIAL' | 'SEASONAL' | 'ONCE';
+  category: string;
+  frequency: 'DAILY' | 'WEEKLY' | 'SPECIAL' | 'SEASONAL' | 'EVENT';
+  actionType: string;
   targetCount: number;
   xpReward: number;
-  coinsReward: number;
+  coinReward: number;
   seasonPointsReward: number;
+  seasonId: string | null;
+  periodKey: string;
   progress: number;
-  periodKey?: string;
-  isCompleted: boolean;
-  isClaimed: boolean;
+  completed: boolean;
+  claimed: boolean;
   canClaim: boolean;
+  endsAt: string | null;
+}
+
+interface MissionHistoryItem {
+  id: string;
+  missionId: string;
+  periodKey: string;
+  xpAwarded: number;
+  coinsAwarded: number;
+  claimedAt: string;
+  missionTitle: string;
+  missionCategory: string;
+  missionFrequency: string;
 }
 
 interface MissionsOverviewResponse {
   missions: DynamicMission[];
-  summary: {
-    totalCompleted: number;
-    totalClaimable: number;
-    totalClaimed: number;
-  };
-  resetCountdowns?: {
-    dailySecondsLeft?: number;
-    weeklySecondsLeft?: number;
-  };
+  history: MissionHistoryItem[];
+  activeSeasonId: string | null;
+  activeSeasonName: string | null;
+  dailyResetAt: string;
+  weeklyResetAt: string;
 }
 
 const CATEGORY_FILTERS = [
@@ -55,20 +58,29 @@ const CATEGORY_FILTERS = [
   { key: 'WEEKLY', label: 'Semanales' },
   { key: 'SEASONAL', label: 'De Temporada' },
   { key: 'QUIZ_ARENA', label: 'Quiz Arena' },
-  { key: 'ACADEMIC', label: 'Académicas' },
-  { key: 'SPECIAL', label: 'Especiales' },
+  { key: 'STUDY', label: 'Estudio' },
+  { key: 'HISTORY', label: 'Historial Reclamado' },
 ];
 
+function formatCountdown(isoDate?: string): string {
+  if (!isoDate) return '';
+  const diff = Math.max(0, new Date(isoDate).getTime() - Date.now());
+  const d = Math.floor(diff / 86_400_000);
+  const h = Math.floor((diff / 3_600_000) % 24);
+  const m = Math.floor((diff / 60_000) % 60);
+  if (d > 0) return `${d}d ${h}h`;
+  return `${h}h ${m}m`;
+}
+
 export const MissionsView: React.FC = () => {
-  const { user } = useAuth();
-  const { addToast } = useToast();
+  const { showToast } = useToast();
 
   const [data, setData] = useState<MissionsOverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [activeFilter, setActiveFilter] = useState('ALL');
   const [claimingId, setClaimingId] = useState<string | null>(null);
+  const [nowTick, setNowTick] = useState(() => Date.now());
 
-  // Fetch missions
   const fetchMissions = useCallback(async () => {
     try {
       const res = await apiFetch<MissionsOverviewResponse>('/api/missions/overview');
@@ -83,51 +95,67 @@ export const MissionsView: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    fetchMissions();
+    void fetchMissions();
   }, [fetchMissions]);
 
-  // Claim handler
+  useEffect(() => {
+    const id = setInterval(() => setNowTick(Date.now()), 30000);
+    return () => clearInterval(id);
+  }, []);
+
   const handleClaimMission = async (mission: DynamicMission) => {
     setClaimingId(mission.id);
     try {
       const res = await apiFetch<{
-        success: boolean;
-        data?: { xpAwarded: number; coinsAwarded: number; seasonPointsAwarded: number };
+        missionId: string;
+        periodKey: string;
+        xpAwarded: number;
+        coinsAwarded: number;
       }>(`/api/missions/${mission.id}/claim`, {
         method: 'POST',
         body: JSON.stringify({ periodKey: mission.periodKey }),
       });
 
-      if (res && res.success) {
-        addToast(
-          `¡Recompensa reclamada! +${res.data?.xpAwarded ?? mission.xpReward} XP, +${
-            res.data?.coinsAwarded ?? mission.coinsReward
-          } Monedas`,
-          'success'
-        );
-        fetchMissions();
-      }
+      showToast(
+        `¡Misión reclamada! +${res?.xpAwarded ?? mission.xpReward} XP, +${
+          res?.coinsAwarded ?? mission.coinReward
+        } monedas y +${mission.seasonPointsReward} pts de temporada`,
+        'success'
+      );
+      void fetchMissions();
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Error al reclamar la misión';
-      addToast(msg, 'error');
+      showToast(err instanceof Error ? err.message : 'Error al reclamar la misión', 'error');
     } finally {
       setClaimingId(null);
     }
   };
 
-  // Filtered list
   const filteredMissions = useMemo(() => {
     if (!data?.missions) return [];
     if (activeFilter === 'ALL') return data.missions;
+    if (activeFilter === 'HISTORY') return [];
     return data.missions.filter((m) => {
-      if (activeFilter === 'DAILY') return m.frequency === 'DAILY';
-      if (activeFilter === 'WEEKLY') return m.frequency === 'WEEKLY';
-      if (activeFilter === 'SEASONAL') return m.frequency === 'SEASONAL';
+      if (['DAILY', 'WEEKLY', 'SEASONAL'].includes(activeFilter)) {
+        return m.frequency === activeFilter;
+      }
       return m.category === activeFilter;
     });
   }, [data, activeFilter]);
 
-  const claimableCount = data?.summary?.totalClaimable || 0;
+  const claimableCount = useMemo(
+    () => (data?.missions || []).filter((m) => m.canClaim).length,
+    [data]
+  );
+
+  // Trigger countdown recalculation on tick
+  const dailyCountdown = useMemo(
+    () => (nowTick ? formatCountdown(data?.dailyResetAt) : ''),
+    [data?.dailyResetAt, nowTick]
+  );
+  const weeklyCountdown = useMemo(
+    () => (nowTick ? formatCountdown(data?.weeklyResetAt) : ''),
+    [data?.weeklyResetAt, nowTick]
+  );
 
   if (loading && !data) {
     return (
@@ -142,19 +170,39 @@ export const MissionsView: React.FC = () => {
       {/* Hero Header */}
       <div className="rounded-3xl p-6 sm:p-8 bg-gradient-to-br from-indigo-950 via-slate-900 to-teal-950 text-white shadow-xl relative overflow-hidden flex flex-col sm:flex-row sm:items-center sm:justify-between gap-6">
         <div className="flex flex-col gap-2 max-w-xl">
-          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-400/30 text-xs font-mono font-bold tracking-wider uppercase w-fit">
-            <Target className="w-3.5 h-3.5" />
-            Misiones Dinámicas MyStudent
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-400/30 text-xs font-mono font-bold tracking-wider uppercase w-fit">
+              <Target className="w-3.5 h-3.5" />
+              Misiones Dinámicas MyStudent
+            </span>
+            {data?.activeSeasonName && (
+              <span className="px-3 py-1 rounded-full bg-amber-500/20 text-amber-200 border border-amber-400/30 text-xs font-semibold">
+                {data.activeSeasonName}
+              </span>
+            )}
           </div>
           <h1 className="text-2xl sm:text-4xl font-black tracking-tight">
             Desafíos Diarios y Académicos
           </h1>
           <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
-            Completa tareas, practica en la arena de quizzes y gana XP, monedas y puntos para avanzar en la temporada actual.
+            Completa sesiones, practica en Quiz Arena y comparte recursos para ganar XP, monedas y puntos de temporada.
           </p>
+          <div className="flex flex-wrap items-center gap-4 pt-1 text-xs font-mono text-slate-300">
+            {dailyCountdown && (
+              <span className="inline-flex items-center gap-1">
+                <Clock className="w-3.5 h-3.5 text-teal-400" />
+                Reinicio diario: {dailyCountdown}
+              </span>
+            )}
+            {weeklyCountdown && (
+              <span className="inline-flex items-center gap-1">
+                <Clock className="w-3.5 h-3.5 text-indigo-400" />
+                Reinicio semanal: {weeklyCountdown}
+              </span>
+            )}
+          </div>
         </div>
 
-        {/* Claimable Banner / Summary */}
         <div className="rounded-2xl p-4 bg-white/10 border border-white/15 backdrop-blur-md flex items-center gap-4 shrink-0">
           <div className="w-12 h-12 rounded-xl bg-amber-500 text-slate-950 flex items-center justify-center font-bold">
             <Gift className="w-6 h-6 fill-slate-950" />
@@ -188,8 +236,42 @@ export const MissionsView: React.FC = () => {
         ))}
       </div>
 
-      {/* Missions Grid */}
-      {filteredMissions.length === 0 ? (
+      {/* Claimed History Tab */}
+      {activeFilter === 'HISTORY' ? (
+        <div className="rounded-3xl p-6 bg-white/80 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col gap-4">
+          <h3 className="font-bold text-base text-slate-900 dark:text-white flex items-center gap-2">
+            <History className="w-5 h-5 text-indigo-600" />
+            Historial de Recompensas Reclamadas
+          </h3>
+          {!data?.history || data.history.length === 0 ? (
+            <p className="text-xs text-slate-400 py-6 text-center">
+              Aún no has reclamado recompensas de misiones.
+            </p>
+          ) : (
+            <div className="flex flex-col divide-y divide-slate-100 dark:divide-slate-800">
+              {data.history.map((h) => (
+                <div
+                  key={h.id}
+                  className="py-3 flex flex-wrap items-center justify-between gap-2 text-xs"
+                >
+                  <div>
+                    <div className="font-bold text-slate-800 dark:text-slate-100">
+                      {h.missionTitle}
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      {h.missionFrequency} · {new Date(h.claimedAt).toLocaleString()}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-3 font-mono font-bold">
+                    <span className="text-indigo-600 dark:text-indigo-400">+{h.xpAwarded} XP</span>
+                    <span className="text-amber-500">+{h.coinsAwarded} monedas</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : filteredMissions.length === 0 ? (
         <div className="rounded-3xl p-10 bg-white/60 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-800 text-center flex flex-col items-center gap-2">
           <Target className="w-10 h-10 text-slate-400 mb-1" />
           <h3 className="font-bold text-slate-800 dark:text-slate-200 text-base">
@@ -211,7 +293,7 @@ export const MissionsView: React.FC = () => {
                 className={`rounded-3xl p-5 border transition-all flex flex-col justify-between gap-4 ${
                   m.canClaim
                     ? 'bg-amber-50/50 dark:bg-amber-950/20 border-amber-300 dark:border-amber-800 ring-2 ring-amber-400/20'
-                    : m.isClaimed
+                    : m.claimed
                     ? 'bg-emerald-50/40 dark:bg-emerald-950/20 border-emerald-300 dark:border-emerald-900 opacity-80'
                     : 'bg-white/80 dark:bg-slate-900/80 border-slate-200/80 dark:border-slate-800 shadow-sm'
                 }`}
@@ -222,17 +304,14 @@ export const MissionsView: React.FC = () => {
                       {m.frequency}
                     </span>
 
-                    {/* Rewards pill list */}
-                    <div className="flex items-center gap-1.5 font-mono text-xs">
+                    <div className="flex items-center gap-2 font-mono text-xs">
                       {m.xpReward > 0 && (
                         <span className="text-indigo-600 dark:text-indigo-400 font-bold">
                           +{m.xpReward} XP
                         </span>
                       )}
-                      {m.coinsReward > 0 && (
-                        <span className="text-amber-500 font-bold">
-                          +{m.coinsReward} 🪙
-                        </span>
+                      {m.coinReward > 0 && (
+                        <span className="text-amber-500 font-bold">+{m.coinReward} mon.</span>
                       )}
                       {m.seasonPointsReward > 0 && (
                         <span className="text-teal-600 dark:text-teal-400 font-bold">
@@ -252,7 +331,6 @@ export const MissionsView: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Progress bar & Claim button */}
                 <div className="flex flex-col gap-2.5 pt-3 border-t border-slate-100 dark:border-slate-800/80">
                   <div className="flex items-center justify-between text-xs font-mono text-slate-500">
                     <span>Progreso</span>
@@ -266,7 +344,7 @@ export const MissionsView: React.FC = () => {
                       className={`h-full transition-all duration-300 rounded-full ${
                         m.canClaim
                           ? 'bg-amber-500'
-                          : m.isClaimed
+                          : m.claimed
                           ? 'bg-emerald-500'
                           : 'bg-indigo-600'
                       }`}
@@ -275,7 +353,7 @@ export const MissionsView: React.FC = () => {
                   </div>
 
                   <div className="flex items-center justify-end mt-1">
-                    {m.isClaimed ? (
+                    {m.claimed ? (
                       <span className="inline-flex items-center gap-1 text-xs font-bold text-emerald-600 dark:text-emerald-400 font-mono py-1">
                         <Check className="w-3.5 h-3.5" /> Reclamada
                       </span>
@@ -290,9 +368,7 @@ export const MissionsView: React.FC = () => {
                         {claimingId === m.id ? 'Reclamando...' : '¡Reclamar Recompensa!'}
                       </button>
                     ) : (
-                      <span className="text-xs text-slate-400 font-mono py-1">
-                        En curso
-                      </span>
+                      <span className="text-xs text-slate-400 font-mono py-1">En curso</span>
                     )}
                   </div>
                 </div>

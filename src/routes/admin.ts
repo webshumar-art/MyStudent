@@ -2968,6 +2968,10 @@ router.patch('/settings', requireRole(['SUPERADMIN', 'ADMIN']), async (req: Auth
         ...current.operationalLimits,
         ...((body.operationalLimits as Record<string, number>) || {}),
       },
+      quizArenaConfig: {
+        ...current.quizArenaConfig,
+        ...((body.quizArenaConfig as Record<string, number>) || {}),
+      },
     });
 
     const serializedValue = nextValue as unknown as Record<string, unknown>;

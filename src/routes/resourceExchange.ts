@@ -8,6 +8,7 @@ import {
   addExchangeComment,
   createExchangeCollection,
   createExchangeResource,
+  deleteExchangeCollection,
   getExchangeExplorer,
   getExchangeResourceDetail,
   rateExchangeResource,
@@ -15,6 +16,7 @@ import {
   reportExchangeResource,
   toggleExchangeFavorite,
   toggleResourceInCollection,
+  updateExchangeResource,
 } from '../services/resourceExchange/ResourceExchangeService.ts';
 
 const router = Router();
@@ -66,6 +68,20 @@ router.get('/resources/:id', async (req: AuthRequest, res) => {
     res.json(detail);
   } catch (error) {
     res.status(404).json({ error: error instanceof Error ? error.message : 'Recurso no encontrado.' });
+  }
+});
+
+router.put('/resources/:id', async (req: AuthRequest, res) => {
+  try {
+    const resource = await updateExchangeResource(
+      req.profile!.id,
+      req.params.id,
+      req.body || {},
+      isAdminRole(req.profile!.role)
+    );
+    res.json({ resource });
+  } catch (error) {
+    res.status(400).json({ error: error instanceof Error ? error.message : 'No se pudo actualizar el recurso.' });
   }
 });
 
@@ -147,6 +163,15 @@ router.post('/collections/:id/toggle', async (req: AuthRequest, res) => {
     res.json(out);
   } catch (error) {
     res.status(400).json({ error: error instanceof Error ? error.message : 'No se pudo guardar en colección.' });
+  }
+});
+
+router.delete('/collections/:id', async (req: AuthRequest, res) => {
+  try {
+    const out = await deleteExchangeCollection(req.profile!.id, req.params.id);
+    res.json(out);
+  } catch (error) {
+    res.status(400).json({ error: error instanceof Error ? error.message : 'No se pudo eliminar la colección.' });
   }
 });
 

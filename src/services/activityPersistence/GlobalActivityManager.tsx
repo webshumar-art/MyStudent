@@ -19,6 +19,7 @@ import {
   makeAudioPlayerActivityKey,
   makeHideSeekActivityKey,
   makePartyActivityKey,
+  makeQuizArenaActivityKey,
   makeStudyRoomActivityKey,
   makeStudySessionActivityKey,
   makeTimerActivityKey,
@@ -70,6 +71,7 @@ interface GlobalActivityContextValue {
   timers: Record<TimerMode, PersistentTimerState | null>;
   activeStudyRoomIds: string[];
   activePartyRoomId: string | null;
+  activeQuizArenaRoomId: string | null;
   lastFocusedStudyRoomId: string | null;
   setLastFocusedStudyRoomId: (roomId: string | null) => void;
 
@@ -100,11 +102,13 @@ interface GlobalActivityContextValue {
   resetTimer: (mode: TimerMode) => void;
   stopTimer: (mode: TimerMode) => void;
 
-  // Study Room / Party / Hide&Seek registration helpers
+  // Study Room / Party / Hide&Seek / Quiz Arena registration helpers
   registerStudyRoom: (roomId: string, meta?: { title?: string; subtitle?: string }) => void;
   leaveStudyRoom: (roomId: string) => Promise<void>;
   leavePartyRoom: (roomId: string) => Promise<void>;
   leaveHideSeekMatch: () => void;
+  registerQuizArenaRoom: (roomId: string, meta?: { title?: string; subtitle?: string; code?: string; status?: string }) => void;
+  leaveQuizArenaRoom: (roomId: string) => Promise<void>;
 
   // Helper formatting
   getActivityElapsedLabel: (activity: PersistentActivityItem, nowMs: number) => string;
@@ -1099,6 +1103,56 @@ export function GlobalActivityProvider({
     [updatePersistedMap]
   );
 
+  const registerQuizArenaRoom = useCallback(
+    (roomId: string, meta?: { title?: string; subtitle?: string; code?: string; status?: string }) => {
+      if (!userIdRef.current || !roomId) return;
+      const key = makeQuizArenaActivityKey(roomId);
+      const nowIso = new Date().toISOString();
+      const existing = persistedMapRef.current.get(key);
+      const item: PersistentActivityItem = {
+        activityKey: key,
+        kind: 'QUIZ_ARENA_MATCH',
+        resourceId: roomId,
+        title: meta?.title || existing?.title || 'Quiz Arena',
+        subtitle: meta?.subtitle || existing?.subtitle || 'Sala activa',
+        route: 'quiz_arena',
+        subTab: null,
+        status: 'ACTIVE',
+        sessionId: globalSessionManager.sessionId,
+        activeTabId: globalSessionManager.tabId,
+        startedAt: existing?.startedAt || nowIso,
+        lastHeartbeatAt: nowIso,
+        updatedAt: nowIso,
+        state: {
+          roomId,
+          code: meta?.code || (existing?.state?.code as string | undefined) || null,
+          status: meta?.status || (existing?.state?.status as string | undefined) || 'LOBBY',
+        },
+      };
+      updatePersistedMap((m) => m.set(key, item), { broadcastItem: item });
+      persistItemRemote(item);
+    },
+    [persistItemRemote, updatePersistedMap]
+  );
+
+  const leaveQuizArenaRoom = useCallback(
+    async (roomId: string) => {
+      const key = makeQuizArenaActivityKey(roomId);
+      updatePersistedMap(
+        (m) => {
+          m.delete(key);
+          return m;
+        },
+        { deletedKey: key }
+      );
+      await Promise.allSettled([
+        apiFetch(`/api/quiz-arena/rooms/${roomId}/leave`, { method: 'POST' }),
+        deleteActivityFromServer(key),
+      ]);
+    },
+    [updatePersistedMap]
+  );
+
   const leaveHideSeekMatch = useCallback(() => {
     const key = makeHideSeekActivityKey();
     backgroundConnectionManager.hideSeek.leaveRoom();
@@ -1118,6 +1172,10 @@ export function GlobalActivityProvider({
       }
       if (activity.kind === 'PARTY_MATCH') {
         onNavigate('party', undefined, { roomId: activity.resourceId });
+        return;
+      }
+      if (activity.kind === 'QUIZ_ARENA_MATCH') {
+        onNavigate('quiz_arena', undefined, { roomId: activity.resourceId });
         return;
       }
       if (activity.kind === 'HIDE_SEEK_MATCH') {
@@ -1161,6 +1219,10 @@ export function GlobalActivityProvider({
           await leavePartyRoom(activity.resourceId);
           showToast('Has salido de MyStudent Party.', 'info');
           break;
+        case 'QUIZ_ARENA_MATCH':
+          await leaveQuizArenaRoom(activity.resourceId);
+          showToast('Has salido de la sala de Quiz Arena.', 'info');
+          break;
         case 'HIDE_SEEK_MATCH':
           leaveHideSeekMatch();
           showToast('Has salido de la partida.', 'info');
@@ -1194,6 +1256,7 @@ export function GlobalActivityProvider({
       globalAudio,
       leaveHideSeekMatch,
       leavePartyRoom,
+      leaveQuizArenaRoom,
       leaveStudyRoom,
       showToast,
       stopTimer,
@@ -1275,6 +1338,11 @@ export function GlobalActivityProvider({
     [activities]
   );
 
+  const activeQuizArenaRoomId = useMemo(
+    () => activities.find((a) => a.kind === 'QUIZ_ARENA_MATCH')?.resourceId || null,
+    [activities]
+  );
+
   const contextValue = useMemo<GlobalActivityContextValue>(
     () => ({
       ready,
@@ -1284,6 +1352,7 @@ export function GlobalActivityProvider({
       timers,
       activeStudyRoomIds,
       activePartyRoomId,
+      activeQuizArenaRoomId,
       lastFocusedStudyRoomId,
       setLastFocusedStudyRoomId,
       openActivity,
@@ -1302,6 +1371,8 @@ export function GlobalActivityProvider({
       leaveStudyRoom,
       leavePartyRoom,
       leaveHideSeekMatch,
+      registerQuizArenaRoom,
+      leaveQuizArenaRoom,
       getActivityElapsedLabel,
     }),
     [
@@ -1312,6 +1383,7 @@ export function GlobalActivityProvider({
       timers,
       activeStudyRoomIds,
       activePartyRoomId,
+      activeQuizArenaRoomId,
       lastFocusedStudyRoomId,
       openActivity,
       stopActivity,
@@ -1329,6 +1401,8 @@ export function GlobalActivityProvider({
       leaveStudyRoom,
       leavePartyRoom,
       leaveHideSeekMatch,
+      registerQuizArenaRoom,
+      leaveQuizArenaRoom,
       getActivityElapsedLabel,
     ]
   );

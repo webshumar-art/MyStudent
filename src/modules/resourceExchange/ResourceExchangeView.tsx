@@ -3,819 +3,1171 @@ import {
   Bookmark,
   BookOpen,
   Check,
-  ChevronDown,
   Download,
-  FileCheck,
+  ExternalLink,
   FileText,
   Filter,
+  Flag,
+  FolderPlus,
   Heart,
   Layers,
   MessageSquare,
+  Pencil,
   Plus,
   Search,
-  Share2,
-  ShieldAlert,
   Sparkles,
   Star,
-  Tag,
   Trash2,
   Upload,
-  User,
   X,
 } from 'lucide-react';
 import { apiFetch, uploadFileToServer } from '../../lib/api.ts';
+import { sanitizeSafeHttpOrAppUrl } from '../../lib/urlSafety.ts';
 import { useAuth } from '../../contexts/AuthContext.tsx';
 import { useToast } from '../../contexts/ToastContext.tsx';
+import { GlobalModal, ModalFormField } from '../../components/ui/GlobalModalSystem.tsx';
 
 interface ExchangeCategory {
   id: string;
-  name: string;
   slug: string;
-  iconName: string | null;
+  name: string;
+  description: string;
+  color: string;
 }
 
-interface ResourceItem {
+interface ExchangeResourceItem {
   id: string;
-  title: string;
-  description: string;
-  resourceType: string;
-  categoryId: string;
-  categoryName?: string;
-  subject: string;
-  educationLevel: string;
   authorId: string;
   authorName: string;
-  authorAvatar?: string | null;
+  authorAvatar: string | null;
+  categoryId: string | null;
+  category?: ExchangeCategory | null;
+  resourceType: string;
+  title: string;
+  description: string;
+  subjectName: string;
+  educationLevel: string;
+  course: string;
+  tagsJson: string[];
+  fileUrl: string | null;
+  fileName: string | null;
+  fileMime: string | null;
+  fileSizeBytes: number;
+  externalUrl: string | null;
+  quizId: string | null;
+  previewText: string;
   downloadsCount: number;
   favoritesCount: number;
-  ratingAverage: number;
-  ratingCount: number;
-  isFavorited?: boolean;
-  myRating?: number;
-  fileUrl?: string;
-  fileName?: string;
-  fileSizeBytes?: number;
-  tags?: string[];
+  avgRating: number;
+  ratingsCount: number;
+  isFeatured: boolean;
+  isOfficial: boolean;
+  isFavorited: boolean;
+  status: string;
   createdAt: string;
 }
 
-interface CollectionItem {
+interface ExchangeCollection {
   id: string;
   name: string;
-  description: string | null;
-  isPrivate: boolean;
-  itemCount: number;
+  description: string;
+  color: string;
+  isDefault: boolean;
+  resourceIds: string[];
 }
 
-interface ExplorerResponse {
-  categories: ExchangeCategory[];
-  resources: ResourceItem[];
-  recommended: ResourceItem[];
-  collections: CollectionItem[];
+interface ResourceComment {
+  id: string;
+  authorId: string;
+  authorName: string;
+  authorAvatar: string | null;
+  body: string;
+  createdAt: string;
 }
+
+interface ResourceDetailPayload {
+  resource: ExchangeResourceItem & { authorLevel?: number; myRating?: number };
+  comments: ResourceComment[];
+}
+
+interface ExplorerPayload {
+  categories: ExchangeCategory[];
+  resources: ExchangeResourceItem[];
+  recommended: ExchangeResourceItem[];
+  quizLibrary: Array<{
+    id: string;
+    title: string;
+    description: string;
+    subject: string;
+    playCount: number;
+    creatorName: string;
+  }>;
+  collections: ExchangeCollection[];
+}
+
+const RESOURCE_TYPE_LABELS: Record<string, string> = {
+  NOTES: 'Apuntes',
+  SUMMARIES: 'Resúmenes',
+  OUTLINES: 'Esquemas',
+  MIND_MAPS: 'Mapas mentales',
+  EXERCISES: 'Ejercicios',
+  FLASHCARDS: 'Flashcards',
+  PRESENTATIONS: 'Presentaciones',
+  DOCUMENTS: 'Documentos',
+  QUIZZES: 'Quizzes',
+  TEMPLATES: 'Plantillas',
+  SUPPLEMENTARY: 'Material extra',
+};
+
+const MAX_FILE_BYTES = 2 * 1024 * 1024;
 
 export const ResourceExchangeView: React.FC = () => {
-  const { user } = useAuth();
-  const { addToast } = useToast();
+  const { profile } = useAuth();
+  const { showToast } = useToast();
 
-  const [activeTab, setActiveTab] = useState<'EXPLORER' | 'COLLECTIONS' | 'MY_UPLOADS'>('EXPLORER');
-  const [data, setData] = useState<ExplorerResponse | null>(null);
+  const [data, setData] = useState<ExplorerPayload | null>(null);
   const [loading, setLoading] = useState(true);
+  const [viewMode, setViewMode] = useState<'EXPLORER' | 'COLLECTIONS'>('EXPLORER');
 
   // Filters
+  const [scope, setScope] = useState<'all' | 'featured' | 'mine' | 'favorites'>('all');
   const [search, setSearch] = useState('');
-  const [selectedCategory, setSelectedCategory] = useState<string>('all');
-  const [selectedType, setSelectedType] = useState<string>('all');
-  const [sortBy, setSortBy] = useState<string>('recent');
+  const [categoryId, setCategoryId] = useState('');
+  const [resourceType, setResourceType] = useState('');
+  const [sort, setSort] = useState<'recent' | 'popular' | 'rating' | 'favorites'>('recent');
+  const [activeCollectionId, setActiveCollectionId] = useState<string>('');
 
-  // Detail Modal
-  const [detailResource, setDetailResource] = useState<ResourceItem | null>(null);
-  const [comments, setComments] = useState<any[]>([]);
-  const [commentText, setCommentText] = useState('');
+  // Detail modal
+  const [detail, setDetail] = useState<ResourceDetailPayload | null>(null);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [commentBody, setCommentBody] = useState('');
   const [submittingComment, setSubmittingComment] = useState(false);
 
-  // Publish Modal
-  const [publishModalOpen, setPublishModalOpen] = useState(false);
+  // Publish / Edit modal
+  const [showPublishModal, setShowPublishModal] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [pubTitle, setPubTitle] = useState('');
-  const [pubDesc, setPubDesc] = useState('');
-  const [pubCategory, setPubCategory] = useState('');
+  const [pubDescription, setPubDescription] = useState('');
+  const [pubCategoryId, setPubCategoryId] = useState('');
   const [pubType, setPubType] = useState('NOTES');
   const [pubSubject, setPubSubject] = useState('');
-  const [pubLevel, setPubLevel] = useState('SECUNDARIA');
-  const [pubTags, setPubTags] = useState('');
+  const [pubLevel, setPubLevel] = useState('ALL');
+  const [pubCourse, setPubCourse] = useState('');
+  const [pubTagsRaw, setPubTagsRaw] = useState('');
+  const [pubExternalUrl, setPubExternalUrl] = useState('');
+  const [pubQuizId, setPubQuizId] = useState('');
+  const [pubPreviewText, setPubPreviewText] = useState('');
   const [pubFile, setPubFile] = useState<File | null>(null);
   const [pubCopyright, setPubCopyright] = useState(false);
   const [publishing, setPublishing] = useState(false);
 
-  // Fetch explorer
-  const fetchExplorer = useCallback(async () => {
-    try {
-      const params = new URLSearchParams();
-      if (search.trim()) params.append('search', search.trim());
-      if (selectedCategory !== 'all') params.append('categoryId', selectedCategory);
-      if (selectedType !== 'all') params.append('resourceType', selectedType);
-      if (sortBy) params.append('sort', sortBy);
-      if (activeTab === 'MY_UPLOADS') params.append('scope', 'mine');
+  // Collection creation
+  const [showNewCollectionModal, setShowNewCollectionModal] = useState(false);
+  const [colName, setColName] = useState('');
+  const [colDesc, setColDesc] = useState('');
+  const [colColor, setColColor] = useState('#2563EB');
 
-      const res = await apiFetch<ExplorerResponse>(`/api/resource-exchange/explorer?${params.toString()}`);
-      if (res) {
-        setData(res);
-        if (!pubCategory && res.categories?.length > 0) {
-          setPubCategory(res.categories[0].id);
-        }
-      }
+  // Report modal
+  const [reportTargetId, setReportTargetId] = useState<string | null>(null);
+  const [reportReason, setReportReason] = useState('Material inadecuado o con errores graves');
+  const [reportDetails, setReportDetails] = useState('');
+
+  const fetchExplorer = useCallback(async () => {
+    setLoading(true);
+    try {
+      const qs = new URLSearchParams({
+        scope,
+        sort,
+        ...(search.trim() ? { search: search.trim() } : {}),
+        ...(categoryId ? { categoryId } : {}),
+        ...(resourceType ? { resourceType } : {}),
+      });
+      const res = await apiFetch<ExplorerPayload>(`/api/resource-exchange/explorer?${qs.toString()}`);
+      setData(res);
     } catch {
-      // ignore
+      showToast('No se pudo cargar la Biblioteca Compartida', 'error');
     } finally {
       setLoading(false);
     }
-  }, [search, selectedCategory, selectedType, sortBy, activeTab, pubCategory]);
+  }, [scope, sort, search, categoryId, resourceType, showToast]);
 
   useEffect(() => {
-    fetchExplorer();
+    void fetchExplorer();
   }, [fetchExplorer]);
 
-  // Load resource details and comments
-  const handleOpenDetail = async (res: ResourceItem) => {
-    setDetailResource(res);
-    try {
-      const detail = await apiFetch<any>(`/api/resource-exchange/resources/${res.id}`);
-      if (detail && detail.comments) {
-        setComments(detail.comments);
-      }
-    } catch {
-      // ignore
-    }
-  };
+  const displayedResources = useMemo(() => {
+    if (!data) return [];
+    if (!activeCollectionId) return data.resources;
+    const col = data.collections.find((c) => c.id === activeCollectionId);
+    if (!col) return data.resources;
+    const setIds = new Set(col.resourceIds);
+    return data.resources.filter((r) => setIds.has(r.id));
+  }, [data, activeCollectionId]);
 
-  // Toggle favorite
-  const handleToggleFavorite = async (resourceId: string) => {
+  const openDetail = async (resourceId: string) => {
+    setLoadingDetail(true);
     try {
-      const res = await apiFetch<{ success: boolean; data: { favorited: boolean } }>(
-        `/api/resource-exchange/resources/${resourceId}/favorite`,
-        { method: 'POST' }
-      );
-      if (res && res.success) {
-        setData((prev) => {
-          if (!prev) return prev;
-          const updated = prev.resources.map((item) =>
-            item.id === resourceId
-              ? {
-                  ...item,
-                  isFavorited: res.data.favorited,
-                  favoritesCount: item.favoritesCount + (res.data.favorited ? 1 : -1),
-                }
-              : item
-          );
-          return { ...prev, resources: updated };
-        });
-        if (detailResource?.id === resourceId) {
-          setDetailResource((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  isFavorited: res.data.favorited,
-                  favoritesCount: prev.favoritesCount + (res.data.favorited ? 1 : -1),
-                }
-              : null
-          );
-        }
-      }
-    } catch {
-      // ignore
-    }
-  };
-
-  // Download resource
-  const handleDownload = async (resource: ResourceItem) => {
-    try {
-      await apiFetch(`/api/resource-exchange/resources/${resource.id}/download`, { method: 'POST' });
-      addToast('Descarga registrada', 'info');
-      if (resource.fileUrl) {
-        window.open(resource.fileUrl, '_blank');
-      }
-      fetchExplorer();
-    } catch {
-      if (resource.fileUrl) window.open(resource.fileUrl, '_blank');
-    }
-  };
-
-  // Rate resource (1-5)
-  const handleRate = async (score: number) => {
-    if (!detailResource) return;
-    try {
-      await apiFetch(`/api/resource-exchange/resources/${detailResource.id}/rate`, {
-        method: 'POST',
-        body: JSON.stringify({ score }),
-      });
-      addToast(`Has valorado este recurso con ${score} estrellas`, 'success');
-      fetchExplorer();
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Error al valorar';
-      addToast(msg, 'error');
-    }
-  };
-
-  // Submit comment
-  const handleAddComment = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!detailResource || !commentText.trim() || submittingComment) return;
-
-    setSubmittingComment(true);
-    try {
-      const res = await apiFetch<{ comment: any }>(
-        `/api/resource-exchange/resources/${detailResource.id}/comments`,
-        {
-          method: 'POST',
-          body: JSON.stringify({ commentText: commentText.trim() }),
-        }
-      );
-      if (res && res.comment) {
-        setComments((prev) => [...prev, res.comment]);
-        setCommentText('');
-      }
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Error al comentar';
-      addToast(msg, 'error');
+      const res = await apiFetch<ResourceDetailPayload>(`/api/resource-exchange/resources/${resourceId}`);
+      setDetail(res);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'No se pudo abrir el recurso', 'error');
     } finally {
-      setSubmittingComment(false);
+      setLoadingDetail(false);
     }
   };
 
-  // Publish Resource
-  const handlePublishResource = async (e: React.FormEvent) => {
+  const resetPublishForm = () => {
+    setEditingId(null);
+    setPubTitle('');
+    setPubDescription('');
+    setPubCategoryId(data?.categories?.[0]?.id || '');
+    setPubType('NOTES');
+    setPubSubject('');
+    setPubLevel('ALL');
+    setPubCourse('');
+    setPubTagsRaw('');
+    setPubExternalUrl('');
+    setPubQuizId('');
+    setPubPreviewText('');
+    setPubFile(null);
+    setPubCopyright(false);
+  };
+
+  const openEditResource = (res: ExchangeResourceItem) => {
+    setEditingId(res.id);
+    setPubTitle(res.title);
+    setPubDescription(res.description || '');
+    setPubCategoryId(res.categoryId || '');
+    setPubType(res.resourceType || 'NOTES');
+    setPubSubject(res.subjectName || '');
+    setPubLevel(res.educationLevel || 'ALL');
+    setPubCourse(res.course || '');
+    setPubTagsRaw((res.tagsJson || []).join(', '));
+    setPubExternalUrl(res.externalUrl || '');
+    setPubQuizId(res.quizId || '');
+    setPubPreviewText(res.previewText || '');
+    setPubFile(null);
+    setPubCopyright(true);
+    setDetail(null);
+    setShowPublishModal(true);
+  };
+
+  const handlePublishSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!pubTitle.trim() || !pubCategory || !pubCopyright) {
-      addToast('Completa todos los campos obligatorios y acepta la declaración de autoría', 'error');
-      return;
+    if (!pubTitle.trim()) return showToast('El título es obligatorio', 'error');
+    if (!editingId && !pubCopyright) {
+      return showToast('Confirma que el recurso es propio o libre para compartir', 'error');
+    }
+    if (pubFile && pubFile.size > MAX_FILE_BYTES) {
+      return showToast('El archivo supera el límite permitido de 2 MB', 'error');
     }
 
     setPublishing(true);
     try {
-      let fileUrl: string | undefined = undefined;
-      let fileName: string | undefined = undefined;
-      let fileSizeBytes: number | undefined = undefined;
-
+      let uploadedFile: { url: string; fileName: string } | null = null;
       if (pubFile) {
-        const uploadRes = await uploadFileToServer(pubFile, 'resource_exchange');
-        if (uploadRes && uploadRes.url) {
-          fileUrl = uploadRes.url;
-          fileName = pubFile.name;
-          fileSizeBytes = pubFile.size;
-        }
+        uploadedFile = await uploadFileToServer(pubFile, 'resource_exchange');
       }
 
-      const tagsArray = pubTags
+      const tags = pubTagsRaw
         .split(',')
         .map((t) => t.trim())
         .filter(Boolean);
 
-      await apiFetch('/api/resource-exchange/resources', {
-        method: 'POST',
-        body: JSON.stringify({
-          title: pubTitle.trim(),
-          description: pubDesc.trim(),
-          categoryId: pubCategory,
-          resourceType: pubType,
-          subject: pubSubject.trim() || 'General',
-          educationLevel: pubLevel,
-          fileUrl,
-          fileName,
-          fileSizeBytes,
-          tags: tagsArray,
-        }),
-      });
-
-      addToast('¡Recurso compartido con la comunidad exitosamente!', 'success');
-      setPublishModalOpen(false);
-      setPubTitle('');
-      setPubDesc('');
-      setPubSubject('');
-      setPubTags('');
-      setPubFile(null);
-      setPubCopyright(false);
-      fetchExplorer();
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Error al publicar el recurso';
-      addToast(msg, 'error');
+      if (editingId) {
+        await apiFetch(`/api/resource-exchange/resources/${editingId}`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            title: pubTitle.trim(),
+            description: pubDescription.trim(),
+            categoryId: pubCategoryId || null,
+            resourceType: pubType,
+            subjectName: pubSubject.trim() || 'General',
+            educationLevel: pubLevel,
+            course: pubCourse.trim(),
+            tags,
+            externalUrl: pubExternalUrl.trim() || null,
+            previewText: pubPreviewText.trim(),
+          }),
+        });
+        showToast('Recurso actualizado correctamente', 'success');
+      } else {
+        await apiFetch('/api/resource-exchange/resources', {
+          method: 'POST',
+          body: JSON.stringify({
+            title: pubTitle.trim(),
+            description: pubDescription.trim(),
+            categoryId: pubCategoryId || null,
+            resourceType: pubType,
+            subjectName: pubSubject.trim() || 'General',
+            educationLevel: pubLevel,
+            course: pubCourse.trim(),
+            tags,
+            fileUrl: uploadedFile?.url || null,
+            fileName: uploadedFile?.fileName || null,
+            fileMime: pubFile?.type || null,
+            fileSizeBytes: pubFile?.size || 0,
+            externalUrl: pubExternalUrl.trim() || null,
+            quizId: pubQuizId || null,
+            previewText: pubPreviewText.trim(),
+            copyrightConfirmed: true,
+          }),
+        });
+        showToast('¡Recurso publicado en la comunidad (+45 XP)!', 'success');
+      }
+      setShowPublishModal(false);
+      resetPublishForm();
+      await fetchExplorer();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Error al guardar el recurso', 'error');
     } finally {
       setPublishing(false);
     }
   };
 
-  if (loading && !data) {
-    return (
-      <div className="min-h-[400px] flex items-center justify-center">
-        <div className="w-8 h-8 border-4 border-indigo-600 border-t-transparent rounded-full animate-spin" />
-      </div>
-    );
-  }
+  const handleDeleteResource = async (resourceId: string) => {
+    try {
+      await apiFetch(`/api/resource-exchange/resources/${resourceId}`, { method: 'DELETE' });
+      showToast('Recurso eliminado', 'info');
+      setDetail(null);
+      await fetchExplorer();
+    } catch {
+      showToast('No se pudo eliminar el recurso', 'error');
+    }
+  };
 
-  const categories = data?.categories || [];
-  const resources = data?.resources || [];
-  const recommended = data?.recommended || [];
+  const handleDownload = async (res: ExchangeResourceItem) => {
+    try {
+      await apiFetch(`/api/resource-exchange/resources/${res.id}/download`, { method: 'POST' });
+    } catch {
+      // non-fatal
+    }
+    const target = sanitizeSafeHttpOrAppUrl(res.fileUrl) || sanitizeSafeHttpOrAppUrl(res.externalUrl);
+    if (target) {
+      window.open(target, '_blank', 'noopener,noreferrer');
+    }
+    await fetchExplorer();
+    if (detail?.resource.id === res.id) {
+      await openDetail(res.id);
+    }
+  };
+
+  const handleToggleFavorite = async (resourceId: string) => {
+    try {
+      const res = await apiFetch<{ favorited: boolean }>(`/api/resource-exchange/resources/${resourceId}/favorite`, {
+        method: 'POST',
+      });
+      showToast(res.favorited ? 'Guardado en favoritos' : 'Eliminado de favoritos', 'info');
+      await fetchExplorer();
+      if (detail?.resource.id === resourceId) {
+        await openDetail(resourceId);
+      }
+    } catch {
+      showToast('Error al actualizar favoritos', 'error');
+    }
+  };
+
+  const handleRate = async (resourceId: string, rating: number) => {
+    try {
+      await apiFetch(`/api/resource-exchange/resources/${resourceId}/rate`, {
+        method: 'POST',
+        body: JSON.stringify({ rating }),
+      });
+      showToast('¡Valoración guardada!', 'success');
+      await fetchExplorer();
+      if (detail?.resource.id === resourceId) {
+        await openDetail(resourceId);
+      }
+    } catch {
+      showToast('Error al enviar valoración', 'error');
+    }
+  };
+
+  const handleCommentSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!detail || !commentBody.trim()) return;
+    setSubmittingComment(true);
+    try {
+      await apiFetch(`/api/resource-exchange/resources/${detail.resource.id}/comments`, {
+        method: 'POST',
+        body: JSON.stringify({ body: commentBody.trim() }),
+      });
+      setCommentBody('');
+      showToast('Comentario publicado', 'success');
+      await openDetail(detail.resource.id);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'No se pudo comentar', 'error');
+    } finally {
+      setSubmittingComment(false);
+    }
+  };
+
+  const handleToggleCollection = async (collectionId: string, resourceId: string) => {
+    try {
+      const res = await apiFetch<{ saved: boolean }>(`/api/resource-exchange/collections/${collectionId}/toggle`, {
+        method: 'POST',
+        body: JSON.stringify({ resourceId }),
+      });
+      showToast(res.saved ? 'Añadido a la colección' : 'Quitado de la colección', 'info');
+      await fetchExplorer();
+    } catch {
+      showToast('Error al actualizar colección', 'error');
+    }
+  };
+
+  const handleCreateCollection = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!colName.trim()) return;
+    try {
+      await apiFetch('/api/resource-exchange/collections', {
+        method: 'POST',
+        body: JSON.stringify({ name: colName.trim(), description: colDesc.trim(), color: colColor }),
+      });
+      showToast('Colección creada', 'success');
+      setShowNewCollectionModal(false);
+      setColName('');
+      setColDesc('');
+      await fetchExplorer();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'No se pudo crear la colección', 'error');
+    }
+  };
+
+  const handleDeleteCollection = async (collectionId: string) => {
+    try {
+      await apiFetch(`/api/resource-exchange/collections/${collectionId}`, { method: 'DELETE' });
+      if (activeCollectionId === collectionId) setActiveCollectionId('');
+      showToast('Colección eliminada', 'info');
+      await fetchExplorer();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'No se pudo eliminar', 'error');
+    }
+  };
+
+  const handleSubmitReport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!reportTargetId) return;
+    try {
+      await apiFetch('/api/resource-exchange/reports', {
+        method: 'POST',
+        body: JSON.stringify({
+          resourceId: reportTargetId,
+          reason: reportReason,
+          details: reportDetails.trim(),
+        }),
+      });
+      showToast('Reporte enviado al equipo de moderación', 'success');
+      setReportTargetId(null);
+      setReportDetails('');
+    } catch {
+      showToast('No se pudo enviar el reporte', 'error');
+    }
+  };
 
   return (
-    <div className="w-full max-w-6xl mx-auto flex flex-col gap-6 px-4 py-6 sm:px-6">
-      {/* Top Banner */}
-      <div className="rounded-3xl p-6 sm:p-8 bg-gradient-to-br from-indigo-950 via-slate-900 to-sky-950 text-white shadow-xl relative overflow-hidden flex flex-col sm:flex-row sm:items-center sm:justify-between gap-6">
-        <div className="flex flex-col gap-2 max-w-xl">
-          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-500/20 text-sky-300 border border-indigo-400/30 text-xs font-mono font-bold tracking-wider uppercase w-fit">
-            <BookOpen className="w-3.5 h-3.5" />
-            Intercambio de Recursos Educativos
-          </div>
-          <h1 className="text-2xl sm:text-4xl font-black tracking-tight">
-            Biblioteca Comunitaria MyStudent
-          </h1>
-          <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
-            Descubre y comparte apuntes, resúmenes, esquemas, cuestionarios y guías de estudio verificadas por compañeros y docentes.
+    <div className="flex flex-col gap-6 max-w-6xl mx-auto pb-10">
+      {/* Header Banner */}
+      <div className="rounded-3xl bg-gradient-to-br from-sky-600 via-blue-600 to-indigo-700 p-6 sm:p-8 text-white shadow-xl flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <div>
+          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/15 text-[11px] font-bold uppercase tracking-wider mb-2">
+            <BookOpen className="w-3.5 h-3.5" /> Resource Exchange
+          </span>
+          <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight">Biblioteca Compartida de Estudio</h1>
+          <p className="text-sm text-white/85 mt-1 max-w-2xl">
+            Descubre apuntes verificados, resúmenes, ejercicios y quizzes compartidos por estudiantes, organiza tus colecciones y aporta tu propio material.
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setPublishModalOpen(true)}
-          className="px-5 py-3 rounded-2xl bg-gradient-to-r from-sky-500 to-indigo-600 hover:from-sky-400 hover:to-indigo-500 text-white font-bold text-xs shadow-lg shadow-sky-500/25 transition-all flex items-center gap-2 shrink-0 self-start sm:self-center"
-        >
-          <Upload className="w-4 h-4" />
-          Publicar Recurso
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              resetPublishForm();
+              setShowPublishModal(true);
+            }}
+            className="px-4 py-2.5 rounded-xl bg-white text-indigo-700 hover:bg-slate-100 text-xs font-bold flex items-center gap-1.5 shadow-sm"
+          >
+            <Plus className="w-4 h-4" /> Compartir Recurso
+          </button>
+        </div>
       </div>
 
-      {/* Navigation Tabs */}
-      <div className="flex items-center gap-2 border-b border-slate-200 dark:border-slate-800 pb-3">
-        <button
-          type="button"
-          onClick={() => setActiveTab('EXPLORER')}
-          className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-all ${
-            activeTab === 'EXPLORER'
-              ? 'bg-indigo-600 text-white shadow-sm'
-              : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
-          }`}
-        >
-          Explorador de Recursos
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveTab('MY_UPLOADS')}
-          className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-all ${
-            activeTab === 'MY_UPLOADS'
-              ? 'bg-indigo-600 text-white shadow-sm'
-              : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
-          }`}
-        >
-          Mis Recursos Publicados
-        </button>
-      </div>
-
-      {/* Recommended Section (Non-AI, subject-preference based) */}
-      {recommended.length > 0 && activeTab === 'EXPLORER' && (
-        <div className="flex flex-col gap-3">
-          <div className="flex items-center gap-2 text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider">
-            <Sparkles className="w-4 h-4 text-amber-500 fill-amber-500" />
-            Recomendados según tus asignaturas y nivel
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-            {recommended.slice(0, 3).map((rec) => (
-              <div
-                key={rec.id}
-                onClick={() => handleOpenDetail(rec)}
-                className="p-4 rounded-2xl bg-amber-50/40 dark:bg-amber-950/20 border border-amber-200/80 dark:border-amber-800/60 hover:border-amber-400 cursor-pointer transition-all flex flex-col justify-between gap-2"
-              >
-                <div className="flex items-center justify-between">
-                  <span className="text-[10px] font-mono font-bold uppercase text-amber-700 dark:text-amber-400">
-                    {rec.subject}
-                  </span>
-                  <span className="text-[10px] text-slate-400">{rec.resourceType}</span>
-                </div>
-                <h4 className="font-bold text-sm text-slate-900 dark:text-white line-clamp-1">
-                  {rec.title}
-                </h4>
-                <div className="flex items-center justify-between text-xs text-slate-500 pt-1 border-t border-amber-100 dark:border-amber-900/40">
-                  <span>{rec.authorName}</span>
-                  <span className="text-amber-500 font-mono flex items-center gap-0.5">
-                    <Star className="w-3 h-3 fill-amber-500" />
-                    {rec.ratingAverage > 0 ? rec.ratingAverage.toFixed(1) : '5.0'}
-                  </span>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* Search & Filter Toolbar */}
-      <div className="flex flex-wrap items-center gap-3">
-        <div className="relative flex-1 min-w-[240px]">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Buscar por título, contenido o palabras clave..."
-            className="w-full pl-9 pr-4 py-2.5 rounded-xl bg-white/80 dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-800 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 shadow-sm"
-          />
-        </div>
-
-        <select
-          value={selectedCategory}
-          onChange={(e) => setSelectedCategory(e.target.value)}
-          className="px-3.5 py-2.5 rounded-xl bg-white/80 dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-800 text-xs font-medium text-slate-700 dark:text-slate-300"
-        >
-          <option value="all">Todas las materias</option>
-          {categories.map((c) => (
-            <option key={c.id} value={c.id}>
-              {c.name}
-            </option>
-          ))}
-        </select>
-
-        <select
-          value={selectedType}
-          onChange={(e) => setSelectedType(e.target.value)}
-          className="px-3.5 py-2.5 rounded-xl bg-white/80 dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-800 text-xs font-medium text-slate-700 dark:text-slate-300"
-        >
-          <option value="all">Todos los formatos</option>
-          <option value="NOTES">Apuntes</option>
-          <option value="SUMMARIES">Resúmenes</option>
-          <option value="OUTLINES">Esquemas</option>
-          <option value="MIND_MAPS">Mapas Mentales</option>
-          <option value="EXERCISES">Ejercicios Resueltos</option>
-          <option value="FLASHCARDS">Fichas de Estudio</option>
-          <option value="PRESENTATIONS">Presentaciones</option>
-          <option value="QUIZZES">Cuestionarios</option>
-        </select>
-
-        <select
-          value={sortBy}
-          onChange={(e) => setSortBy(e.target.value)}
-          className="px-3.5 py-2.5 rounded-xl bg-white/80 dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-800 text-xs font-medium text-slate-700 dark:text-slate-300"
-        >
-          <option value="recent">Más recientes</option>
-          <option value="rating">Mejor valorados</option>
-          <option value="downloads">Más descargados</option>
-        </select>
-      </div>
-
-      {/* Resources Grid */}
-      {resources.length === 0 ? (
-        <div className="rounded-3xl p-10 bg-white/60 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-800 text-center flex flex-col items-center gap-2">
-          <BookOpen className="w-10 h-10 text-slate-400 mb-1" />
-          <h3 className="font-bold text-slate-800 dark:text-slate-200 text-base">
-            No se encontraron recursos educativos
-          </h3>
-          <p className="text-xs text-slate-400 max-w-xs">
-            Prueba a cambiar tus filtros de búsqueda o sé el primero en subir un resumen.
-          </p>
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-          {resources.map((item) => (
-            <div
-              key={item.id}
-              className="rounded-3xl p-5 bg-white/80 dark:bg-slate-900/80 backdrop-blur-md border border-slate-200/80 dark:border-slate-800 hover:border-indigo-400 shadow-sm transition-all flex flex-col justify-between gap-4 group"
+      {/* Main Mode Switch & Scopes */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2 overflow-x-auto no-scrollbar">
+          {[
+            { id: 'all', label: 'Explorar todo' },
+            { id: 'featured', label: 'Destacados y Oficiales' },
+            { id: 'favorites', label: 'Mis Favoritos' },
+            { id: 'mine', label: 'Mis Aportes' },
+          ].map((s) => (
+            <button
+              key={s.id}
+              type="button"
+              onClick={() => {
+                setViewMode('EXPLORER');
+                setActiveCollectionId('');
+                setScope(s.id as typeof scope);
+              }}
+              className={`px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap transition-all ${
+                viewMode === 'EXPLORER' && !activeCollectionId && scope === s.id
+                  ? 'bg-indigo-600 text-white shadow-sm'
+                  : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+              }`}
             >
-              <div className="flex flex-col gap-2.5">
-                <div className="flex items-center justify-between">
-                  <span className="px-2.5 py-0.5 rounded-lg bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 font-bold text-[11px] uppercase tracking-wider font-mono">
-                    {item.subject}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleToggleFavorite(item.id);
-                    }}
-                    className={`p-1.5 rounded-xl transition-colors ${
-                      item.isFavorited ? 'text-rose-500 fill-rose-500' : 'text-slate-400 hover:text-rose-500'
-                    }`}
-                  >
-                    <Heart className={`w-4 h-4 ${item.isFavorited ? 'fill-rose-500' : ''}`} />
-                  </button>
-                </div>
+              {s.label}
+            </button>
+          ))}
+          <button
+            type="button"
+            onClick={() => setViewMode('COLLECTIONS')}
+            className={`px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap flex items-center gap-1.5 transition-all ${
+              viewMode === 'COLLECTIONS' || Boolean(activeCollectionId)
+                ? 'bg-indigo-600 text-white shadow-sm'
+                : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5" /> Colecciones ({data?.collections?.length || 0})
+          </button>
+        </div>
 
-                <h3
-                  onClick={() => handleOpenDetail(item)}
-                  className="font-bold text-base text-slate-900 dark:text-white line-clamp-1 cursor-pointer group-hover:text-indigo-600 transition-colors"
-                >
-                  {item.title}
-                </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400 line-clamp-2 leading-relaxed">
-                  {item.description || 'Recurso educativo compartido con la comunidad de MyStudent.'}
-                </p>
+        <button
+          type="button"
+          onClick={() => setShowNewCollectionModal(true)}
+          className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center gap-1.5"
+        >
+          <FolderPlus className="w-3.5 h-3.5" /> Nueva Colección
+        </button>
+      </div>
 
-                <div className="flex items-center gap-2 text-[11px] text-slate-400 font-mono mt-1">
-                  <span>{item.resourceType}</span>
-                  <span>·</span>
-                  <span>{item.educationLevel}</span>
-                </div>
-              </div>
-
-              <div className="flex flex-col gap-3 pt-3 border-t border-slate-100 dark:border-slate-800">
-                <div className="flex items-center justify-between text-xs text-slate-500 font-mono">
-                  <span className="flex items-center gap-1 text-amber-500">
-                    <Star className="w-3 h-3 fill-amber-500" />
-                    {item.ratingAverage > 0 ? item.ratingAverage.toFixed(1) : '5.0'}
-                  </span>
-                  <span className="flex items-center gap-1">
-                    <Download className="w-3 h-3 text-slate-400" />
-                    {item.downloadsCount}
-                  </span>
-                </div>
-
+      {/* COLLECTIONS MANAGER VIEW */}
+      {viewMode === 'COLLECTIONS' && (
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          {data?.collections?.map((col) => (
+            <div key={col.id} className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 flex flex-col gap-3">
+              <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => handleOpenDetail(item)}
-                    className="flex-1 py-2 px-3 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold transition-colors"
-                  >
-                    Detalles
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleDownload(item)}
-                    className="flex-1 py-2 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold transition-all shadow-sm flex items-center justify-center gap-1.5"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    Descargar
-                  </button>
+                  <span className="w-3 h-3 rounded-full" style={{ backgroundColor: col.color || '#2563EB' }} />
+                  <h3 className="font-bold text-sm text-slate-900 dark:text-white">{col.name}</h3>
                 </div>
+                {!col.isDefault && (
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteCollection(col.id)}
+                    className="p-1 rounded-lg hover:bg-rose-50 text-rose-500"
+                    title="Eliminar colección"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+              <p className="text-xs text-slate-500 flex-1">{col.description || 'Colección personalizada de estudio.'}</p>
+              <div className="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-slate-800">
+                <span className="text-xs font-semibold text-slate-500">{col.resourceIds.length} recursos guardados</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveCollectionId(col.id);
+                    setViewMode('EXPLORER');
+                  }}
+                  className="px-3 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-300 text-xs font-semibold"
+                >
+                  Abrir
+                </button>
               </div>
             </div>
           ))}
         </div>
       )}
 
-      {/* Resource Detail Modal */}
-      {detailResource && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-3xl p-6 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col gap-5">
-            <div className="flex items-center justify-between">
-              <span className="px-3 py-1 rounded-full bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 font-bold text-xs uppercase font-mono">
-                {detailResource.subject} · {detailResource.resourceType}
+      {/* EXPLORER VIEW */}
+      {viewMode === 'EXPLORER' && (
+        <>
+          {activeCollectionId && (
+            <div className="rounded-2xl bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 px-4 py-2.5 flex items-center justify-between text-xs">
+              <span className="font-semibold text-indigo-900 dark:text-indigo-200">
+                Filtrando por colección: {data?.collections.find((c) => c.id === activeCollectionId)?.name}
               </span>
               <button
                 type="button"
-                onClick={() => setDetailResource(null)}
-                className="p-1 rounded-xl text-slate-400 hover:text-slate-600"
+                onClick={() => setActiveCollectionId('')}
+                className="text-indigo-600 font-bold hover:underline"
               >
-                <X className="w-5 h-5" />
+                Ver todos los recursos
               </button>
             </div>
+          )}
 
-            <div>
-              <h2 className="text-xl font-bold text-slate-900 dark:text-white">
-                {detailResource.title}
+          {/* Search & Filters */}
+          <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="relative">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Buscar apuntes, asignatura, tag..."
+                className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs"
+              />
+            </div>
+
+            <select
+              value={categoryId}
+              onChange={(e) => setCategoryId(e.target.value)}
+              className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs"
+            >
+              <option value="">Todas las categorías</option>
+              {data?.categories?.map((cat) => (
+                <option key={cat.id} value={cat.id}>
+                  {cat.name}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={resourceType}
+              onChange={(e) => setResourceType(e.target.value)}
+              className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs"
+            >
+              <option value="">Todos los formatos</option>
+              {Object.entries(RESOURCE_TYPE_LABELS).map(([key, label]) => (
+                <option key={key} value={key}>
+                  {label}
+                </option>
+              ))}
+            </select>
+
+            <div className="flex items-center gap-2">
+              <Filter className="w-4 h-4 text-slate-400 shrink-0" />
+              <select
+                value={sort}
+                onChange={(e) => setSort(e.target.value as typeof sort)}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs"
+              >
+                <option value="recent">Más recientes</option>
+                <option value="popular">Más descargados</option>
+                <option value="rating">Mejor valorados</option>
+                <option value="favorites">Más guardados</option>
+              </select>
+            </div>
+          </div>
+
+          {/* Recommended row when exploring */}
+          {scope === 'all' && !activeCollectionId && !search && (data?.recommended?.length || 0) > 0 && (
+            <section className="flex flex-col gap-3">
+              <h2 className="font-bold text-sm text-slate-900 dark:text-white flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-amber-500" />
+                Recomendados para tu nivel y asignaturas
               </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
-                {detailResource.description}
-              </p>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                {data!.recommended.slice(0, 3).map((res) => (
+                  <button
+                    key={res.id}
+                    type="button"
+                    onClick={() => openDetail(res.id)}
+                    className="text-left rounded-2xl bg-gradient-to-br from-indigo-50 to-sky-50 dark:from-indigo-950/30 dark:to-sky-950/30 border border-indigo-200/70 dark:border-indigo-800/60 p-4 hover:shadow-md transition-all"
+                  >
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <span className="text-[10px] font-bold uppercase text-indigo-600">{res.subjectName}</span>
+                      <span className="text-[11px] font-semibold text-amber-600 flex items-center gap-0.5">
+                        <Star className="w-3 h-3 fill-amber-400 text-amber-400" /> {res.avgRating.toFixed(1)}
+                      </span>
+                    </div>
+                    <h3 className="font-bold text-sm text-slate-900 dark:text-white line-clamp-1">{res.title}</h3>
+                    <p className="text-xs text-slate-500 line-clamp-1 mt-0.5">{res.authorName}</p>
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {/* Resources Grid */}
+          {loading && !data ? (
+            <div className="py-12 flex justify-center">
+              <div className="w-8 h-8 border-4 border-indigo-600 border-t-transparent rounded-full animate-spin" />
+            </div>
+          ) : displayedResources.length === 0 ? (
+            <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-12 text-center">
+              <BookOpen className="w-10 h-10 text-slate-300 mx-auto mb-2" />
+              <p className="text-sm font-medium text-slate-500">No hay recursos con los filtros actuales.</p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+              {displayedResources.map((res) => (
+                <div key={res.id} className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 flex flex-col gap-3 hover:border-indigo-300 dark:hover:border-indigo-700 transition-all">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="px-2 py-0.5 rounded-lg bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 text-[10px] font-bold">
+                        {RESOURCE_TYPE_LABELS[res.resourceType] || res.resourceType}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[10px] font-semibold">
+                        {res.subjectName}
+                      </span>
+                      {res.isOfficial && (
+                        <span className="px-2 py-0.5 rounded-lg bg-amber-100 text-amber-800 text-[10px] font-bold">
+                          OFICIAL
+                        </span>
+                      )}
+                      {res.isFeatured && (
+                        <span className="px-2 py-0.5 rounded-lg bg-indigo-100 text-indigo-700 text-[10px] font-bold">
+                          DESTACADO
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleToggleFavorite(res.id)}
+                      className="p-1.5 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                      title="Guardar en favoritos"
+                    >
+                      <Heart className={`w-4 h-4 ${res.isFavorited ? 'fill-rose-500 text-rose-500' : 'text-slate-400'}`} />
+                    </button>
+                  </div>
+
+                  <button type="button" onClick={() => openDetail(res.id)} className="text-left">
+                    <h3 className="font-bold text-base text-slate-900 dark:text-white line-clamp-2 hover:text-indigo-600">
+                      {res.title}
+                    </h3>
+                    <p className="text-xs text-slate-500 line-clamp-2 mt-1">{res.description || res.previewText}</p>
+                  </button>
+
+                  {res.tagsJson?.length > 0 && (
+                    <div className="flex flex-wrap gap-1">
+                      {res.tagsJson.slice(0, 4).map((t) => (
+                        <span key={t} className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-[10px] text-slate-500">
+                          #{t}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="mt-auto pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs text-slate-500">
+                    <span>Por {res.authorName}</span>
+                    <div className="flex items-center gap-3">
+                      <span className="flex items-center gap-1">
+                        <Star className="w-3.5 h-3.5 text-amber-400 fill-amber-400" />
+                        {res.avgRating.toFixed(1)}
+                      </span>
+                      <span className="flex items-center gap-1">
+                        <Download className="w-3.5 h-3.5" />
+                        {res.downloadsCount}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+
+      {/* DETAIL MODAL */}
+      <GlobalModal
+        open={Boolean(detail || loadingDetail)}
+        onClose={() => setDetail(null)}
+        maxWidthClass="max-w-2xl"
+        icon={<BookOpen className="w-5 h-5" />}
+        eyebrow={
+          detail
+            ? `${RESOURCE_TYPE_LABELS[detail.resource.resourceType] || detail.resource.resourceType} · ${detail.resource.subjectName || 'General'}`
+            : 'Intercambio de Recursos'
+        }
+        title={detail ? detail.resource.title : 'Cargando recurso...'}
+        subtitle={
+          detail
+            ? `Compartido por ${detail.resource.authorName} · ${detail.resource.downloadsCount} descargas`
+            : undefined
+        }
+        status={loadingDetail && !detail ? 'loading' : 'idle'}
+        statusTitle="Cargando recurso..."
+        statusMessage="Recuperando archivo, valoraciones y comentarios."
+      >
+        {detail && (
+          <div className="flex flex-col gap-4">
+            {detail.resource.description && (
+              <p className="text-sm text-[var(--ms-text)] whitespace-pre-line">{detail.resource.description}</p>
+            )}
+
+            {detail.resource.previewText && (
+              <div className="rounded-2xl ms-surface-inset p-4 text-xs text-[var(--ms-text)] whitespace-pre-line max-h-56 overflow-y-auto">
+                {detail.resource.previewText}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2">
+              {(detail.resource.fileUrl || detail.resource.externalUrl) && (
+                <button
+                  type="button"
+                  onClick={() => handleDownload(detail.resource)}
+                  className="px-4 py-2 rounded-xl liquid-btn-primary text-white text-xs font-bold flex items-center gap-1.5"
+                >
+                  {detail.resource.fileUrl ? <Download className="w-4 h-4" /> : <ExternalLink className="w-4 h-4" />}
+                  {detail.resource.fileUrl ? `Descargar (${detail.resource.fileName || 'archivo'})` : 'Abrir enlace externo'}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => handleToggleFavorite(detail.resource.id)}
+                className="px-3.5 py-2 rounded-xl ms-surface text-xs font-semibold text-[var(--ms-text)] flex items-center gap-1.5"
+              >
+                <Heart className={`w-4 h-4 ${detail.resource.isFavorited ? 'fill-rose-500 text-rose-500' : ''}`} />
+                {detail.resource.isFavorited ? 'En favoritos' : 'Favorito'}
+              </button>
+
+              {detail.resource.authorId === profile?.id ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => openEditResource(detail.resource)}
+                    className="px-3.5 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 text-amber-800 dark:text-amber-200 text-xs font-semibold flex items-center gap-1.5"
+                  >
+                    <Pencil className="w-3.5 h-3.5" /> Editar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteResource(detail.resource.id)}
+                    className="px-3.5 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-700 dark:text-rose-300 text-xs font-semibold flex items-center gap-1.5"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" /> Eliminar
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setReportTargetId(detail.resource.id);
+                    setDetail(null);
+                  }}
+                  className="px-3 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-700 dark:text-rose-300 text-xs font-semibold flex items-center gap-1"
+                >
+                  <Flag className="w-3.5 h-3.5" /> Reportar
+                </button>
+              )}
             </div>
 
-            {/* Author info & stats */}
-            <div className="flex items-center justify-between p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/60 dark:border-slate-800 text-xs">
-              <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-xl bg-indigo-600 text-white font-bold flex items-center justify-center text-xs">
-                  {detailResource.authorName.slice(0, 2).toUpperCase()}
-                </div>
-                <div>
-                  <div className="font-bold text-slate-900 dark:text-white">
-                    {detailResource.authorName}
-                  </div>
-                  <div className="text-[10px] text-slate-400">
-                    Publicado el {new Date(detailResource.createdAt).toLocaleDateString()}
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-3 font-mono">
-                <span>{detailResource.downloadsCount} descargas</span>
-                <span className="text-amber-500 flex items-center gap-1 font-bold">
-                  <Star className="w-3.5 h-3.5 fill-amber-500" />
-                  {detailResource.ratingAverage > 0 ? detailResource.ratingAverage.toFixed(1) : '5.0'}
+            {data?.collections && data.collections.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t ms-hairline">
+                <span className="text-xs font-semibold text-[var(--ms-text-muted)] flex items-center gap-1 mr-1">
+                  <Bookmark className="w-3.5 h-3.5" /> Guardar en colección:
                 </span>
+                {data.collections.map((col) => {
+                  const saved = col.resourceIds.includes(detail.resource.id);
+                  return (
+                    <button
+                      key={col.id}
+                      type="button"
+                      onClick={() => handleToggleCollection(col.id, detail.resource.id)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1 transition-all ${
+                        saved
+                          ? 'bg-emerald-600 text-white'
+                          : 'ms-surface-inset text-[var(--ms-text-muted)]'
+                      }`}
+                    >
+                      {saved && <Check className="w-3 h-3" />}
+                      {col.name}
+                    </button>
+                  );
+                })}
               </div>
-            </div>
+            )}
 
-            {/* Rate Widget */}
-            <div className="flex items-center justify-between p-3 rounded-2xl bg-slate-50 dark:bg-slate-800/40 text-xs">
-              <span className="text-slate-600 dark:text-slate-400 font-medium">
-                ¿Qué te pareció este material?
+            <div className="flex items-center justify-between pt-2 border-t ms-hairline">
+              <span className="text-xs font-semibold text-[var(--ms-text)] tabular-nums">
+                Valoración ({detail.resource.avgRating.toFixed(1)} · {detail.resource.ratingsCount} votos):
               </span>
               <div className="flex items-center gap-1">
                 {[1, 2, 3, 4, 5].map((star) => (
                   <button
                     key={star}
                     type="button"
-                    onClick={() => handleRate(star)}
-                    className="p-1 text-slate-300 hover:text-amber-500 transition-colors"
+                    onClick={() => handleRate(detail.resource.id, star)}
+                    className="p-1"
                   >
-                    <Star className="w-4 h-4 hover:fill-amber-500" />
+                    <Star
+                      className={`w-4 h-4 ${
+                        star <= (detail.resource.myRating || 0)
+                          ? 'fill-amber-400 text-amber-400'
+                          : 'text-[var(--ms-text-muted)]/40 hover:text-amber-400'
+                      }`}
+                    />
                   </button>
                 ))}
               </div>
             </div>
 
-            {/* Comments Thread */}
-            <div className="flex flex-col gap-3">
-              <h4 className="font-bold text-sm text-slate-900 dark:text-white flex items-center gap-1.5">
-                <MessageSquare className="w-4 h-4 text-indigo-600" />
-                Comentarios ({comments.length})
+            <div className="flex flex-col gap-3 pt-2 border-t ms-hairline">
+              <h4 className="font-bold text-xs text-[var(--ms-text)] flex items-center gap-1.5">
+                <MessageSquare className="w-3.5 h-3.5 text-[var(--ms-electric)]" />
+                Comentarios ({detail.comments.length})
               </h4>
-
-              <div className="max-h-36 overflow-y-auto flex flex-col gap-2 text-xs">
-                {comments.length === 0 ? (
-                  <p className="text-slate-400 text-center py-2">
-                    Sé el primero en dejar un comentario o agradecimiento.
-                  </p>
-                ) : (
-                  comments.map((c) => (
-                    <div
-                      key={c.id}
-                      className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/60 dark:border-slate-800"
-                    >
-                      <div className="flex items-center justify-between font-bold text-slate-800 dark:text-slate-200">
-                        <span>{c.authorName || 'Estudiante'}</span>
-                        <span className="text-[10px] text-slate-400 font-normal font-mono">
-                          {new Date(c.createdAt).toLocaleDateString()}
-                        </span>
-                      </div>
-                      <p className="text-slate-600 dark:text-slate-300 mt-1">{c.commentText}</p>
-                    </div>
-                  ))
-                )}
-              </div>
-
-              <form onSubmit={handleAddComment} className="flex gap-2 mt-1">
+              <form onSubmit={handleCommentSubmit} className="flex gap-2">
                 <input
                   type="text"
-                  value={commentText}
-                  onChange={(e) => setCommentText(e.target.value)}
-                  placeholder="Escribe un comentario..."
-                  className="flex-1 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs"
+                  value={commentBody}
+                  onChange={(e) => setCommentBody(e.target.value)}
+                  placeholder="Escribe una duda o agradecimiento..."
+                  className="flex-1 px-3 py-2 rounded-xl ms-surface-inset text-xs text-[var(--ms-text)]"
                 />
                 <button
                   type="submit"
-                  disabled={!commentText.trim() || submittingComment}
-                  className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white font-bold text-xs"
+                  disabled={submittingComment || !commentBody.trim()}
+                  className="px-4 py-2 rounded-xl liquid-btn-primary disabled:opacity-50 text-white text-xs font-semibold"
                 >
                   Enviar
                 </button>
               </form>
-            </div>
-
-            <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-100 dark:border-slate-800">
-              <button
-                type="button"
-                onClick={() => setDetailResource(null)}
-                className="px-4 py-2 text-xs font-semibold text-slate-600 dark:text-slate-300"
-              >
-                Cerrar
-              </button>
-              <button
-                type="button"
-                onClick={() => handleDownload(detailResource)}
-                className="px-6 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs shadow-md flex items-center gap-2"
-              >
-                <Download className="w-4 h-4" />
-                Descargar Documento
-              </button>
+              <div className="flex flex-col gap-2 max-h-48 overflow-y-auto">
+                {detail.comments.map((c) => (
+                  <div key={c.id} className="rounded-xl ms-surface-inset p-3 text-xs">
+                    <div className="flex items-center justify-between mb-0.5">
+                      <span className="font-bold text-[var(--ms-text)]">{c.authorName}</span>
+                      <span className="text-[10px] text-[var(--ms-text-muted)] tabular-nums">{new Date(c.createdAt).toLocaleDateString()}</span>
+                    </div>
+                    <p className="text-[var(--ms-text-muted)]">{c.body}</p>
+                  </div>
+                ))}
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </GlobalModal>
 
-      {/* Publish Resource Modal */}
-      {publishModalOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <form
-            onSubmit={handlePublishResource}
-            className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-3xl p-6 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col gap-4"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="font-bold text-base text-slate-900 dark:text-white flex items-center gap-2">
-                <Upload className="w-5 h-5 text-indigo-600" />
-                Publicar Recurso Educativo
-              </h3>
-              <button
-                type="button"
-                onClick={() => setPublishModalOpen(false)}
-                className="p-1 rounded-xl text-slate-400"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
+      {/* PUBLISH / EDIT MODAL */}
+      <GlobalModal
+        open={showPublishModal}
+        onClose={() => setShowPublishModal(false)}
+        maxWidthClass="max-w-lg"
+        icon={<Upload className="w-5 h-5" />}
+        eyebrow="Intercambio de recursos"
+        title={editingId ? 'Editar Recurso' : 'Compartir Recurso de Estudio'}
+        subtitle="Comparte apuntes, resúmenes, guías o enlaces verificados con la comunidad."
+        isDirty={Boolean(pubTitle.trim() || pubPreviewText.trim())}
+      >
+        <form onSubmit={handlePublishSubmit} className="flex flex-col gap-3">
+          <ModalFormField label="Título del recurso" required>
+            <input
+              type="text"
+              value={pubTitle}
+              onChange={(e) => setPubTitle(e.target.value)}
+              placeholder="Ej: Resumen completo de Genética Molecular"
+              className="w-full px-3.5 py-2.5 rounded-xl ms-surface-inset text-sm text-[var(--ms-text)]"
+              required
+            />
+          </ModalFormField>
 
-            <div className="flex flex-col gap-1.5">
-              <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                Título del recurso *
-              </label>
-              <input
-                type="text"
-                value={pubTitle}
-                onChange={(e) => setPubTitle(e.target.value)}
-                placeholder="Ej: Esquema completo de la Revolución Francesa"
-                required
-                className="px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm"
-              />
-            </div>
+          <div className="grid grid-cols-2 gap-2">
+            <select
+              value={pubCategoryId}
+              onChange={(e) => setPubCategoryId(e.target.value)}
+              className="px-3 py-2 rounded-xl ms-surface-inset text-sm text-[var(--ms-text)]"
+            >
+              <option value="">Categoría...</option>
+              {data?.categories?.map((cat) => (
+                <option key={cat.id} value={cat.id}>
+                  {cat.name}
+                </option>
+              ))}
+            </select>
+            <select
+              value={pubType}
+              onChange={(e) => setPubType(e.target.value)}
+              className="px-3 py-2 rounded-xl ms-surface-inset text-sm text-[var(--ms-text)]"
+            >
+              {Object.entries(RESOURCE_TYPE_LABELS).map(([k, lbl]) => (
+                <option key={k} value={k}>
+                  {lbl}
+                </option>
+              ))}
+            </select>
+          </div>
 
-            <div className="grid grid-cols-2 gap-3">
-              <div className="flex flex-col gap-1.5">
-                <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                  Materia / Categoría *
-                </label>
+          <div className="grid grid-cols-2 gap-2">
+            <input
+              type="text"
+              value={pubSubject}
+              onChange={(e) => setPubSubject(e.target.value)}
+              placeholder="Asignatura (ej. Física)"
+              className="px-3 py-2 rounded-xl ms-surface-inset text-sm text-[var(--ms-text)]"
+            />
+            <input
+              type="text"
+              value={pubCourse}
+              onChange={(e) => setPubCourse(e.target.value)}
+              placeholder="Curso (ej. 2º Bachillerato)"
+              className="px-3 py-2 rounded-xl ms-surface-inset text-sm text-[var(--ms-text)]"
+            />
+          </div>
+
+          <textarea
+            rows={2}
+            value={pubDescription}
+            onChange={(e) => setPubDescription(e.target.value)}
+            placeholder="Descripción breve de qué incluye..."
+            className="px-3.5 py-2 rounded-xl ms-surface-inset text-sm text-[var(--ms-text)]"
+          />
+
+          <textarea
+            rows={3}
+            value={pubPreviewText}
+            onChange={(e) => setPubPreviewText(e.target.value)}
+            placeholder="Texto o resumen directo (opcional, útil si no adjuntas archivo)..."
+            className="px-3.5 py-2 rounded-xl ms-surface-inset text-sm text-[var(--ms-text)]"
+          />
+
+          <input
+            type="url"
+            value={pubExternalUrl}
+            onChange={(e) => setPubExternalUrl(e.target.value)}
+            placeholder="Enlace externo HTTP/HTTPS (opcional)"
+            className="px-3.5 py-2 rounded-xl ms-surface-inset text-sm text-[var(--ms-text)]"
+          />
+
+          {!editingId && (
+            <>
+              {data?.quizLibrary && data.quizLibrary.length > 0 && (
                 <select
-                  value={pubCategory}
-                  onChange={(e) => setPubCategory(e.target.value)}
-                  className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs"
+                  value={pubQuizId}
+                  onChange={(e) => setPubQuizId(e.target.value)}
+                  className="px-3 py-2 rounded-xl ms-surface-inset text-xs text-[var(--ms-text)]"
                 >
-                  {categories.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
+                  <option value="">Vincular quiz público de Quiz Arena (opcional)</option>
+                  {data.quizLibrary.map((q) => (
+                    <option key={q.id} value={q.id}>
+                      {q.title} ({q.subject})
                     </option>
                   ))}
                 </select>
-              </div>
+              )}
 
-              <div className="flex flex-col gap-1.5">
-                <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                  Tipo de formato
+              <div className="flex items-center justify-between gap-2 rounded-2xl border border-dashed ms-hairline p-3 text-xs">
+                <span className="text-[var(--ms-text-muted)] truncate">
+                  {pubFile ? `${pubFile.name} (${(pubFile.size / 1024).toFixed(0)} KB)` : 'Adjuntar archivo (PDF, imagen o texto, máx 2 MB)'}
+                </span>
+                <label className="px-3 py-1.5 rounded-xl ms-surface font-semibold text-[var(--ms-text)] cursor-pointer flex items-center gap-1.5">
+                  <Upload className="w-3.5 h-3.5" /> Seleccionar
+                  <input
+                    type="file"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0] || null;
+                      if (f && f.size > MAX_FILE_BYTES) {
+                        showToast('El archivo supera el máximo permitido de 2 MB', 'error');
+                        return;
+                      }
+                      setPubFile(f);
+                    }}
+                  />
                 </label>
-                <select
-                  value={pubType}
-                  onChange={(e) => setPubType(e.target.value)}
-                  className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs"
-                >
-                  <option value="NOTES">Apuntes</option>
-                  <option value="SUMMARIES">Resúmenes</option>
-                  <option value="OUTLINES">Esquemas</option>
-                  <option value="MIND_MAPS">Mapas Mentales</option>
-                  <option value="EXERCISES">Ejercicios</option>
-                  <option value="FLASHCARDS">Fichas de Estudio</option>
-                  <option value="PRESENTATIONS">Presentaciones</option>
-                  <option value="QUIZZES">Cuestionarios</option>
-                </select>
               </div>
-            </div>
+            </>
+          )}
 
-            <div className="flex flex-col gap-1.5">
-              <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                Descripción
-              </label>
-              <textarea
-                value={pubDesc}
-                onChange={(e) => setPubDesc(e.target.value)}
-                placeholder="Explica brevemente qué temas abarca y cómo utilizarlo..."
-                rows={2}
-                className="px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs"
-              />
-            </div>
+          <input
+            type="text"
+            value={pubTagsRaw}
+            onChange={(e) => setPubTagsRaw(e.target.value)}
+            placeholder="Etiquetas (separadas por coma)"
+            className="px-3.5 py-2 rounded-xl ms-surface-inset text-sm text-[var(--ms-text)]"
+          />
 
-            <div className="flex flex-col gap-1.5">
-              <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                Adjuntar Archivo (PDF, DOCX, PNG, ZIP, máx 25MB)
-              </label>
-              <input
-                type="file"
-                onChange={(e) => setPubFile(e.target.files?.[0] || null)}
-                className="text-xs text-slate-500 file:mr-3 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-indigo-50 file:text-indigo-700 hover:file:bg-indigo-100"
-              />
-            </div>
-
-            {/* Copyright declaration */}
-            <div className="flex items-start gap-2.5 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/60 dark:border-slate-700 text-xs">
+          {!editingId && (
+            <label className="flex items-start gap-2 text-xs text-[var(--ms-text-muted)] pt-1">
               <input
                 type="checkbox"
-                id="copyrightCheck"
                 checked={pubCopyright}
                 onChange={(e) => setPubCopyright(e.target.checked)}
+                required
                 className="mt-0.5"
               />
-              <label htmlFor="copyrightCheck" className="text-slate-600 dark:text-slate-300 cursor-pointer">
-                Certifico que soy el autor o poseo los derechos y autorizaciones para compartir este material con fines educativos sin infringir propiedad intelectual.
-              </label>
-            </div>
+              <span>Confirmo que este material es de elaboración propia o cuenta con licencia libre para compartirlo con estudiantes.</span>
+            </label>
+          )}
 
-            <div className="flex items-center justify-end gap-2 mt-2">
-              <button
-                type="button"
-                onClick={() => setPublishModalOpen(false)}
-                className="px-4 py-2 text-xs font-semibold text-slate-600 dark:text-slate-300"
-              >
-                Cancelar
-              </button>
-              <button
-                type="submit"
-                disabled={publishing || !pubCopyright}
-                className="px-6 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-bold text-xs shadow-md"
-              >
-                {publishing ? 'Subiendo...' : 'Publicar Recurso'}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+          <button
+            type="submit"
+            disabled={publishing}
+            className="mt-1 py-2.5 rounded-xl liquid-btn-primary disabled:opacity-50 text-white text-sm font-semibold"
+          >
+            {publishing ? 'Guardando...' : editingId ? 'Guardar Cambios' : 'Publicar Recurso'}
+          </button>
+        </form>
+      </GlobalModal>
+
+      {/* NEW COLLECTION MODAL */}
+      <GlobalModal
+        open={showNewCollectionModal}
+        onClose={() => setShowNewCollectionModal(false)}
+        maxWidthClass="max-w-sm"
+        icon={<FolderPlus className="w-5 h-5" />}
+        eyebrow="Biblioteca personal"
+        title="Nueva Colección"
+      >
+        <form onSubmit={handleCreateCollection} className="flex flex-col gap-3">
+          <ModalFormField label="Nombre de la colección" required>
+            <input
+              type="text"
+              value={colName}
+              onChange={(e) => setColName(e.target.value)}
+              placeholder="Ej. Selectividad 2026"
+              className="w-full px-3.5 py-2.5 rounded-xl ms-surface-inset text-sm text-[var(--ms-text)]"
+              required
+            />
+          </ModalFormField>
+          <ModalFormField label="Descripción opcional">
+            <input
+              type="text"
+              value={colDesc}
+              onChange={(e) => setColDesc(e.target.value)}
+              placeholder="Descripción opcional"
+              className="w-full px-3.5 py-2 rounded-xl ms-surface-inset text-sm text-[var(--ms-text)]"
+            />
+          </ModalFormField>
+          <label className="text-xs font-semibold text-[var(--ms-text)] flex items-center justify-between">
+            Color identificador
+            <input type="color" value={colColor} onChange={(e) => setColColor(e.target.value)} className="w-10 h-8 rounded cursor-pointer" />
+          </label>
+          <button type="submit" className="mt-1 py-2.5 rounded-xl liquid-btn-primary text-white text-sm font-semibold">
+            Crear Colección
+          </button>
+        </form>
+      </GlobalModal>
+
+      {/* REPORT RESOURCE MODAL */}
+      <GlobalModal
+        open={Boolean(reportTargetId)}
+        onClose={() => setReportTargetId(null)}
+        maxWidthClass="max-w-md"
+        icon={<Flag className="w-5 h-5 text-rose-500" />}
+        eyebrow="Moderación de recursos"
+        title="Reportar Recurso"
+      >
+        <form onSubmit={handleSubmitReport} className="flex flex-col gap-3">
+          <ModalFormField label="Motivo del reporte">
+            <select
+              value={reportReason}
+              onChange={(e) => setReportReason(e.target.value)}
+              className="w-full px-3.5 py-2.5 rounded-xl ms-surface-inset text-sm text-[var(--ms-text)]"
+            >
+              <option value="Material inadecuado o con errores graves">Material inadecuado o con errores graves</option>
+              <option value="Infracción de derechos de autor">Infracción de derechos de autor</option>
+              <option value="Enlace roto o inseguro">Enlace roto o inseguro</option>
+              <option value="Spam o publicidad">Spam o publicidad</option>
+            </select>
+          </ModalFormField>
+          <ModalFormField label="Describe el problema">
+            <textarea
+              rows={3}
+              value={reportDetails}
+              onChange={(e) => setReportDetails(e.target.value)}
+              placeholder="Describe el problema..."
+              className="w-full px-3.5 py-2.5 rounded-xl ms-surface-inset text-sm text-[var(--ms-text)]"
+            />
+          </ModalFormField>
+          <button type="submit" className="py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-sm font-semibold">
+            Enviar Reporte
+          </button>
+        </form>
+      </GlobalModal>
     </div>
   );
 };

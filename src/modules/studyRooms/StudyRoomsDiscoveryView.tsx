@@ -18,7 +18,13 @@ import { useToast } from '../../contexts/ToastContext.tsx';
 import { Avatar } from '../../components/ui/Avatar.tsx';
 import { EmptyState } from '../../components/ui/EmptyState.tsx';
 import { LoadingState } from '../../components/ui/LoadingState.tsx';
-import { Modal } from '../../components/ui/Modal.tsx';
+import {
+  GlobalModal,
+  ModalFormField,
+  ModalOptionCard,
+  ModalStepIndicator,
+  useModalWizardState,
+} from '../../components/ui/GlobalModalSystem.tsx';
 import { Select } from '../../components/ui/FormControls.tsx';
 import type { Subject } from '../../types/mystudent.ts';
 import type {
@@ -61,6 +67,7 @@ export function StudyRoomsDiscoveryView({
   const [joiningRoomId, setJoiningRoomId] = useState<string | null>(null);
 
   const [createOpen, setCreateOpen] = useState(false);
+  const createWizard = useModalWizardState(2);
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
@@ -140,6 +147,7 @@ export function StudyRoomsDiscoveryView({
         }),
       });
       setCreateOpen(false);
+      createWizard.reset();
       setName('');
       setDescription('');
       setTopic('');
@@ -403,179 +411,244 @@ export function StudyRoomsDiscoveryView({
         )}
       </section>
 
-      {/* Create Room Modal */}
-      <Modal
+      {/* Create Room Modal — Onboarding 2-Step Wizard */}
+      <GlobalModal
         open={createOpen}
-        onClose={() => setCreateOpen(false)}
+        onClose={() => {
+          setCreateOpen(false);
+          createWizard.reset();
+        }}
+        maxWidthClass="max-w-2xl"
+        eyebrow="Salas de Estudio"
         title="Crear nueva sala de estudio"
-      >
-        <form onSubmit={handleCreateRoom} className="space-y-3.5 text-xs">
-          <div className="space-y-1">
-            <label className="font-medium text-slate-700 dark:text-slate-200">Nombre de la sala *</label>
-            <input
-              type="text"
-              required
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="Ej: Repaso Derivadas 2º Bachillerato"
-              className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
-            />
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <Select
-              label="Asignatura"
-              value={subjectId}
-              onChange={(id) => {
-                setSubjectId(id);
-                const found = subjects.find((s) => s.id === id);
-                if (found) setSubjectLabel(found.name);
-              }}
-              options={[
-                { value: '', label: 'Tema general / libre' },
-                ...subjects.map((s) => ({ value: s.id, label: s.name })),
-              ]}
-            />
-
-            <div className="space-y-1">
-              <label className="font-medium text-slate-700 dark:text-slate-200">Etiqueta visible de materia</label>
-              <input
-                type="text"
-                value={subjectLabel}
-                onChange={(e) => setSubjectLabel(e.target.value)}
-                placeholder="Ej: Matemáticas, Física..."
-                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
-              />
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <div className="space-y-1 sm:col-span-2">
-              <label className="font-medium text-slate-700 dark:text-slate-200">Tema u objetivo</label>
-              <input
-                type="text"
-                value={topic}
-                onChange={(e) => setTopic(e.target.value)}
-                placeholder="Ej: Resolver exámenes PAU"
-                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
-              />
-            </div>
-            <Select
-              label="Idioma"
-              value={language}
-              onChange={setLanguage}
-              options={[
-                { value: 'es', label: 'Español' },
-                { value: 'en', label: 'Inglés' },
-                { value: 'ca', label: 'Catalán' },
-                { value: 'eu', label: 'Euskera' },
-                { value: 'gl', label: 'Gallego' },
-              ]}
-            />
-          </div>
-
-          <textarea
-            rows={2}
-            value={description}
-            onChange={(e) => setDescription(e.target.value)}
-            placeholder="Descripción breve o reglas del grupo..."
-            className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
-          />
-
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-            <Select
-              label="Visibilidad"
-              value={visibility}
-              onChange={(val) => setVisibility(val as 'PUBLIC' | 'PRIVATE')}
-              options={[
-                { value: 'PUBLIC', label: 'Pública' },
-                { value: 'PRIVATE', label: 'Privada (código/invitación)' },
-              ]}
-            />
-
-            <div className="space-y-1">
-              <label className="font-medium text-slate-700 dark:text-slate-200">Capacidad máx.</label>
-              <input
-                type="number"
-                min={2}
-                max={50}
-                value={maxParticipants}
-                onChange={(e) => setMaxParticipants(Number(e.target.value))}
-                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
-              />
-            </div>
-
-            <div className="col-span-2 sm:col-span-1">
-              <Select
-                label="Edición de pizarra"
-                value={whiteboardEditMode}
-                onChange={(val) => setWhiteboardEditMode(val as WhiteboardEditMode)}
-                options={[
-                  { value: 'ALL', label: 'Todos los miembros' },
-                  { value: 'SELECTED', label: 'Solo autorizados' },
-                  { value: 'HOSTS_ONLY', label: 'Solo anfitrión/mods' },
-                ]}
-              />
-            </div>
-          </div>
-
-          <div className="grid grid-cols-2 gap-2 pt-1 text-slate-600 dark:text-slate-300">
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={allowVoice}
-                onChange={(e) => setAllowVoice(e.target.checked)}
-                className="rounded border-slate-300"
-              />
-              <span>Permitir audio en vivo</span>
-            </label>
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={allowChallenges}
-                onChange={(e) => setAllowChallenges(e.target.checked)}
-                className="rounded border-slate-300"
-              />
-              <span>Permitir retos</span>
-            </label>
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={allowParticipantMaterials}
-                onChange={(e) => setAllowParticipantMaterials(e.target.checked)}
-                className="rounded border-slate-300"
-              />
-              <span>Subida de materiales</span>
-            </label>
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={allowParticipantTasks}
-                onChange={(e) => setAllowParticipantTasks(e.target.checked)}
-                className="rounded border-slate-300"
-              />
-              <span>Tareas compartidas</span>
-            </label>
-          </div>
-
-          <div className="flex justify-end gap-2 pt-2">
+        subtitle="Configura el enfoque académico y los permisos colaborativos antes de entrar."
+        icon={<Users className="w-5 h-5" />}
+        isDirty={Boolean(name.trim() || description.trim() || topic.trim())}
+        status={creating ? 'loading' : 'idle'}
+        statusTitle="Creando sala de estudio..."
+        statusMessage="Preparando espacio colaborativo y pizarra en vivo."
+        footer={
+          <div className="w-full flex items-center justify-between gap-2">
             <button
               type="button"
-              onClick={() => setCreateOpen(false)}
-              className="rounded-xl border border-slate-200 dark:border-slate-700 px-3.5 py-2"
+              onClick={() => {
+                if (createWizard.isFirst) {
+                  setCreateOpen(false);
+                  createWizard.reset();
+                } else {
+                  createWizard.prev();
+                }
+              }}
+              className="rounded-xl border border-[var(--ms-border)] px-4 py-2 text-xs font-semibold text-[var(--ms-text-muted)] hover:text-[var(--ms-text)] whitespace-nowrap shrink-0"
             >
-              Cancelar
+              {createWizard.isFirst ? 'Cancelar' : 'Anterior'}
             </button>
-            <button
-              type="submit"
-              disabled={creating}
-              className="liquid-btn-primary rounded-xl px-4 py-2 font-semibold disabled:opacity-50"
-            >
-              {creating ? 'Creando sala…' : 'Crear y entrar'}
-            </button>
+            {createWizard.isLast ? (
+              <button
+                type="submit"
+                form="study-room-create-form"
+                disabled={creating || !name.trim()}
+                className="liquid-btn-primary rounded-xl px-5 py-2.5 text-xs font-semibold disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                {creating ? 'Creando sala…' : 'Crear y entrar'}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  if (!name.trim()) {
+                    showToast('Introduce un nombre para la sala antes de continuar.', 'info');
+                    return;
+                  }
+                  createWizard.next();
+                }}
+                className="liquid-btn-primary rounded-xl px-5 py-2.5 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <span>Siguiente: Privacidad y pizarra</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
+        }
+      >
+        <ModalStepIndicator
+          steps={[
+            { id: 'identity', title: 'Identidad y materia', subtitle: 'Nombre, tema e idioma' },
+            { id: 'privacy', title: 'Privacidad y herramientas', subtitle: 'Acceso, audio y pizarra' },
+          ]}
+          currentStep={createWizard.step}
+          maxReachableStep={createWizard.furthestStep}
+          onSelectStep={(idx) => createWizard.goTo(idx)}
+        />
+
+        <form id="study-room-create-form" onSubmit={handleCreateRoom} className="space-y-4 text-xs mt-4">
+          {createWizard.step === 0 ? (
+            <>
+              <ModalFormField label="Nombre de la sala" required>
+                <input
+                  type="text"
+                  required
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="Ej: Repaso Derivadas 2º Bachillerato"
+                  className="w-full rounded-xl ms-surface-inset px-3 py-2.5 text-sm text-[var(--ms-text)]"
+                />
+              </ModalFormField>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <Select
+                  label="Asignatura"
+                  value={subjectId}
+                  onChange={(id) => {
+                    setSubjectId(id);
+                    const found = subjects.find((s) => s.id === id);
+                    if (found) setSubjectLabel(found.name);
+                  }}
+                  options={[
+                    { value: '', label: 'Tema general / libre' },
+                    ...subjects.map((s) => ({ value: s.id, label: s.name })),
+                  ]}
+                />
+
+                <ModalFormField label="Etiqueta visible de materia">
+                  <input
+                    type="text"
+                    value={subjectLabel}
+                    onChange={(e) => setSubjectLabel(e.target.value)}
+                    placeholder="Ej: Matemáticas, Física..."
+                    className="w-full rounded-xl ms-surface-inset px-3 py-2 text-xs text-[var(--ms-text)]"
+                  />
+                </ModalFormField>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <ModalFormField label="Tema u objetivo" className="sm:col-span-2">
+                  <input
+                    type="text"
+                    value={topic}
+                    onChange={(e) => setTopic(e.target.value)}
+                    placeholder="Ej: Resolver exámenes PAU"
+                    className="w-full rounded-xl ms-surface-inset px-3 py-2 text-xs text-[var(--ms-text)]"
+                  />
+                </ModalFormField>
+                <Select
+                  label="Idioma"
+                  value={language}
+                  onChange={setLanguage}
+                  options={[
+                    { value: 'es', label: 'Español' },
+                    { value: 'en', label: 'Inglés' },
+                    { value: 'ca', label: 'Catalán' },
+                    { value: 'eu', label: 'Euskera' },
+                    { value: 'gl', label: 'Gallego' },
+                  ]}
+                />
+              </div>
+
+              <ModalFormField label="Descripción o reglas del grupo (opcional)">
+                <textarea
+                  rows={2}
+                  value={description}
+                  onChange={(e) => setDescription(e.target.value)}
+                  placeholder="Comparte el ritmo de estudio, Pomodoro previsto o normas de convivencia..."
+                  className="w-full rounded-xl ms-surface-inset px-3 py-2 text-xs text-[var(--ms-text)]"
+                />
+              </ModalFormField>
+            </>
+          ) : (
+            <>
+              <ModalFormField label="Visibilidad de la sala">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <ModalOptionCard
+                    selected={visibility === 'PUBLIC'}
+                    onClick={() => setVisibility('PUBLIC')}
+                    icon={<Globe className="w-4 h-4" />}
+                    title="Sala Pública"
+                    description="Visible en el catálogo de descubrimiento para cualquier estudiante."
+                  />
+                  <ModalOptionCard
+                    selected={visibility === 'PRIVATE'}
+                    onClick={() => setVisibility('PRIVATE')}
+                    icon={<Lock className="w-4 h-4" />}
+                    title="Sala Privada"
+                    description="Acceso exclusivo con código de invitación o enlace directo."
+                  />
+                </div>
+              </ModalFormField>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <ModalFormField label="Capacidad máxima (2–50)">
+                  <input
+                    type="number"
+                    min={2}
+                    max={50}
+                    value={maxParticipants}
+                    onChange={(e) => setMaxParticipants(Number(e.target.value))}
+                    className="w-full rounded-xl ms-surface-inset px-3 py-2 text-xs font-mono tabular-nums text-[var(--ms-text)]"
+                  />
+                </ModalFormField>
+                <Select
+                  label="Edición de pizarra"
+                  value={whiteboardEditMode}
+                  onChange={(val) => setWhiteboardEditMode(val as WhiteboardEditMode)}
+                  options={[
+                    { value: 'ALL', label: 'Todos los miembros' },
+                    { value: 'SELECTED', label: 'Solo autorizados' },
+                    { value: 'HOSTS_ONLY', label: 'Solo anfitrión/mods' },
+                  ]}
+                />
+              </div>
+
+              <ModalFormField label="Herramientas activas en la sala">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 text-[var(--ms-text)]">
+                  {[
+                    {
+                      checked: allowVoice,
+                      onChange: setAllowVoice,
+                      label: 'Audio en vivo',
+                      desc: 'Canal de voz grupal para estudiar',
+                    },
+                    {
+                      checked: allowChallenges,
+                      onChange: setAllowChallenges,
+                      label: 'Retos de estudio',
+                      desc: 'Objetivos compartidos con XP',
+                    },
+                    {
+                      checked: allowParticipantMaterials,
+                      onChange: setAllowParticipantMaterials,
+                      label: 'Subida de materiales',
+                      desc: 'Compartir apuntes y PDFs',
+                    },
+                    {
+                      checked: allowParticipantTasks,
+                      onChange: setAllowParticipantTasks,
+                      label: 'Tareas compartidas',
+                      desc: 'Checklist grupal en vivo',
+                    },
+                  ].map((item) => (
+                    <label
+                      key={item.label}
+                      className="flex items-start gap-2.5 rounded-2xl ms-surface-inset p-3 cursor-pointer hover:border-[rgba(var(--ms-accent-rgb),0.4)] transition-colors"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={item.checked}
+                        onChange={(e) => item.onChange(e.target.checked)}
+                        className="mt-0.5 rounded border-slate-300"
+                      />
+                      <span>
+                        <span className="block font-semibold text-xs">{item.label}</span>
+                        <span className="block text-[11px] text-[var(--ms-text-muted)]">{item.desc}</span>
+                      </span>
+                    </label>
+                  ))}
+                </div>
+              </ModalFormField>
+            </>
+          )}
         </form>
-      </Modal>
+      </GlobalModal>
     </div>
   );
 }

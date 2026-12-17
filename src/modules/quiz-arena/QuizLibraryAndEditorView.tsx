@@ -1,49 +1,70 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
   BookOpen,
-  Check,
   CheckCircle2,
   Copy,
   Edit3,
-  Eye,
+  Flag,
   Heart,
-  HelpCircle,
-  Layers,
-  Lightbulb,
-  Plus,
   Play,
-  RotateCcw,
+  Plus,
   Search,
-  Share2,
-  Sparkles,
+  Send,
   Star,
   Trash2,
-  Upload,
   X,
 } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
+import { sanitizeQuizImageSource } from '../../lib/urlSafety.ts';
 import { useAuth } from '../../contexts/AuthContext.tsx';
 import { useToast } from '../../contexts/ToastContext.tsx';
+import {
+  GlobalModal,
+  ModalFormField,
+  ModalOptionCard,
+} from '../../components/ui/GlobalModalSystem.tsx';
 import type { QuizArenaMode, QuizDifficulty, QuizQuestionType } from '../../types/quizArena.ts';
+
+interface CategoryItem {
+  id: string;
+  slug: string;
+  name: string;
+  icon: string;
+}
 
 interface QuizSummary {
   id: string;
+  creatorId: string;
+  creatorName: string;
+  categoryId: string | null;
+  category: CategoryItem | null;
   title: string;
   description: string;
-  categorySlug: string;
-  categoryName: string;
   subject: string;
-  difficulty: QuizDifficulty;
+  educationLevel: string;
+  language: string;
+  visibility: string;
+  status: string;
+  moderationReason?: string;
+  isOfficial: boolean;
+  defaultTimeSec: number;
+  powerupsEnabled: boolean;
   questionCount: number;
-  timePerQuestionSec: number;
   playCount: number;
   favoriteCount: number;
-  ratingAverage: number;
-  ratingCount: number;
-  isOfficial: boolean;
-  authorId: string;
-  authorName: string;
-  isFavorited?: boolean;
+  avgRating: number;
+  ratingsCount: number;
+  isFavorited: boolean;
+}
+
+interface QuizRatingItem {
+  id: string;
+  rating: number;
+  comment: string;
+  userName: string;
+  createdAt: string;
 }
 
 interface QuestionDraft {
@@ -51,243 +72,450 @@ interface QuestionDraft {
   position: number;
   questionType: QuizQuestionType;
   prompt: string;
-  imageUrl?: string;
+  explanation: string;
+  imageUrl: string;
   options: Array<{ id: string; text: string }>;
   correctAnswer: Record<string, unknown>;
-  explanation?: string;
+  revealMs: number;
   pointsBase: number;
   timeLimitSec: number;
+  difficulty: QuizDifficulty;
 }
 
 interface QuizLibraryAndEditorViewProps {
   onPlayQuiz: (quizId: string, mode: QuizArenaMode) => void;
 }
 
-const CATEGORIES = [
-  { slug: 'all', name: 'Todas las materias' },
-  { slug: 'ciencias', name: 'Ciencias' },
-  { slug: 'matematicas', name: 'Matemáticas' },
-  { slug: 'historia', name: 'Historia' },
-  { slug: 'lengua', name: 'Lengua y Literatura' },
-  { slug: 'idiomas', name: 'Idiomas' },
-  { slug: 'arte', name: 'Arte y Música' },
-  { slug: 'tecnologia', name: 'Tecnología e Info' },
-  { slug: 'geografia', name: 'Geografía' },
-  { slug: 'logica', name: 'Lógica y Retos' },
-  { slug: 'cultura-general', name: 'Cultura General' },
+const QUESTION_TYPES: Array<{ value: QuizQuestionType; label: string }> = [
+  { value: 'MULTIPLE_CHOICE', label: 'Opción múltiple' },
+  { value: 'TRUE_FALSE', label: 'Verdadero / Falso' },
+  { value: 'IMAGE_QUIZ', label: 'Quiz visual / Imagen' },
+  { value: 'OBSERVATION', label: 'Observación / Diagrama' },
+  { value: 'MEMORY', label: 'Memoria rápida' },
+  { value: 'SEQUENCE', label: 'Ordenar secuencia' },
+  { value: 'SHORT_ANSWER', label: 'Respuesta corta' },
 ];
 
 export const QuizLibraryAndEditorView: React.FC<QuizLibraryAndEditorViewProps> = ({
   onPlayQuiz,
 }) => {
   const { user } = useAuth();
-  const { addToast } = useToast();
+  const { showToast } = useToast();
 
-  const [activeTab, setActiveTab] = useState<'OFFICIAL' | 'COMMUNITY' | 'EDITOR'>('OFFICIAL');
+  const [activeTab, setActiveTab] = useState<'official' | 'community' | 'mine' | 'favorites' | 'EDITOR'>('official');
   const [quizzes, setQuizzes] = useState<QuizSummary[]>([]);
+  const [categories, setCategories] = useState<CategoryItem[]>([]);
   const [loading, setLoading] = useState(true);
+
+  // Filters
   const [search, setSearch] = useState('');
-  const [selectedCategory, setSelectedCategory] = useState('all');
-  const [selectedDifficulty, setSelectedDifficulty] = useState<string>('all');
+  const [selectedCategory, setSelectedCategory] = useState('ALL');
+  const [selectedDifficulty, setSelectedDifficulty] = useState('ALL');
+  const [selectedLanguage, setSelectedLanguage] = useState('ALL');
+  const [sortBy, setSortBy] = useState<'popular' | 'rating' | 'recent'>('popular');
 
-  // Selected Quiz Modal
+  // Detail modal
   const [detailQuiz, setDetailQuiz] = useState<QuizSummary | null>(null);
+  const [detailRatings, setDetailRatings] = useState<QuizRatingItem[]>([]);
   const [selectedMode, setSelectedMode] = useState<QuizArenaMode>('QUIZ_CLASSIC');
+  const [ratingScore, setRatingScore] = useState(5);
+  const [ratingComment, setRatingComment] = useState('');
+  const [submittingRating, setSubmittingRating] = useState(false);
 
-  // Quiz Editor State
+  // Report modal
+  const [reportTargetId, setReportTargetId] = useState<string | null>(null);
+  const [reportReason, setReportReason] = useState('Contenido erróneo o inapropiado');
+  const [reportDetails, setReportDetails] = useState('');
+
+  // Editor state
+  const [editingQuizId, setEditingQuizId] = useState<string | null>(null);
   const [editorTitle, setEditorTitle] = useState('');
   const [editorDesc, setEditorDesc] = useState('');
-  const [editorCategory, setEditorCategory] = useState('ciencias');
-  const [editorSubject, setEditorSubject] = useState('General');
-  const [editorDifficulty, setEditorDifficulty] = useState<QuizDifficulty>('MEDIUM');
+  const [editorCategoryId, setEditorCategoryId] = useState('');
+  const [editorSubject, setEditorSubject] = useState('Matemáticas');
+  const [editorLanguage, setEditorLanguage] = useState<'es' | 'ca' | 'en'>('es');
+  const [editorVisibility, setEditorVisibility] = useState<'PUBLIC' | 'PRIVATE'>('PUBLIC');
   const [editorTime, setEditorTime] = useState(20);
+  const [editorPowerups, setEditorPowerups] = useState(true);
   const [editorQuestions, setEditorQuestions] = useState<QuestionDraft[]>([]);
   const [savingQuiz, setSavingQuiz] = useState(false);
 
-  // Fetch quizzes
-  const fetchQuizzes = useCallback(async () => {
-    setLoading(true);
+  const isStaff = ['ADMIN', 'SUPERADMIN', 'MODERATOR'].includes(String(user?.role || '').toUpperCase());
+
+  const fetchMeta = useCallback(async () => {
     try {
-      const res = await apiFetch<{ success: boolean; data: QuizSummary[] }>('/api/quiz-arena/quizzes');
-      if (res && res.success && Array.isArray(res.data)) {
-        setQuizzes(res.data);
+      const res = await apiFetch<{ categories: CategoryItem[] }>('/api/quiz-arena/meta');
+      if (Array.isArray(res?.categories)) {
+        setCategories(res.categories);
+        if (!editorCategoryId && res.categories[0]) {
+          setEditorCategoryId(res.categories[0].id);
+        }
       }
     } catch {
       // ignore
+    }
+  }, [editorCategoryId]);
+
+  const fetchQuizzes = useCallback(async () => {
+    if (activeTab === 'EDITOR') return;
+    setLoading(true);
+    try {
+      const params = new URLSearchParams();
+      params.set('scope', activeTab);
+      params.set('sort', sortBy);
+      if (selectedCategory !== 'ALL') params.set('categoryId', selectedCategory);
+      if (selectedDifficulty !== 'ALL') params.set('difficulty', selectedDifficulty);
+      if (selectedLanguage !== 'ALL') params.set('language', selectedLanguage);
+      if (search.trim()) params.set('search', search.trim());
+
+      const res = await apiFetch<{ quizzes: QuizSummary[] }>(`/api/quiz-arena/quizzes?${params.toString()}`);
+      setQuizzes(Array.isArray(res?.quizzes) ? res.quizzes : []);
+    } catch {
+      setQuizzes([]);
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [activeTab, sortBy, selectedCategory, selectedDifficulty, selectedLanguage, search]);
 
   useEffect(() => {
-    fetchQuizzes();
+    void fetchMeta();
+  }, [fetchMeta]);
+
+  useEffect(() => {
+    void fetchQuizzes();
   }, [fetchQuizzes]);
 
-  // Filtered quizzes
-  const filteredQuizzes = useMemo(() => {
-    return quizzes.filter((q) => {
-      if (activeTab === 'OFFICIAL' && !q.isOfficial) return false;
-      if (activeTab === 'COMMUNITY' && q.isOfficial) return false;
-      if (selectedCategory !== 'all' && q.categorySlug !== selectedCategory) return false;
-      if (selectedDifficulty !== 'all' && q.difficulty !== selectedDifficulty) return false;
-      if (search.trim()) {
-        const query = search.toLowerCase();
-        return (
-          q.title.toLowerCase().includes(query) ||
-          q.description.toLowerCase().includes(query) ||
-          q.subject.toLowerCase().includes(query)
-        );
-      }
-      return true;
-    });
-  }, [quizzes, activeTab, selectedCategory, selectedDifficulty, search]);
+  const openQuizDetail = async (quiz: QuizSummary) => {
+    setDetailQuiz(quiz);
+    setDetailRatings([]);
+    try {
+      const res = await apiFetch<{ quiz: QuizSummary; ratings: QuizRatingItem[] }>(
+        `/api/quiz-arena/quizzes/${quiz.id}`
+      );
+      if (res?.quiz) setDetailQuiz(res.quiz);
+      if (Array.isArray(res?.ratings)) setDetailRatings(res.ratings);
+    } catch {
+      // keep summary
+    }
+  };
 
-  // Toggle favorite
   const handleToggleFavorite = async (quizId: string) => {
     try {
-      const res = await apiFetch<{ success: boolean; data: { favorited: boolean } }>(
+      const res = await apiFetch<{ favorited: boolean }>(
         `/api/quiz-arena/quizzes/${quizId}/favorite`,
         { method: 'POST' }
       );
-      if (res && res.success) {
-        setQuizzes((prev) =>
-          prev.map((q) =>
-            q.id === quizId
-              ? {
-                  ...q,
-                  isFavorited: res.data.favorited,
-                  favoriteCount: q.favoriteCount + (res.data.favorited ? 1 : -1),
-                }
-              : q
-          )
-        );
+      setQuizzes((prev) =>
+        prev.map((q) =>
+          q.id === quizId
+            ? {
+                ...q,
+                isFavorited: res.favorited,
+                favoriteCount: Math.max(0, q.favoriteCount + (res.favorited ? 1 : -1)),
+              }
+            : q
+        )
+      );
+      if (detailQuiz?.id === quizId) {
+        setDetailQuiz((prev) => (prev ? { ...prev, isFavorited: res.favorited } : null));
       }
     } catch {
-      // ignore
+      showToast('No se pudo actualizar favoritos', 'error');
     }
   };
 
-  // Add question in editor
-  const handleAddQuestion = (type: QuizQuestionType = 'MULTIPLE_CHOICE') => {
+  const handleRateQuiz = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!detailQuiz) return;
+    setSubmittingRating(true);
+    try {
+      const res = await apiFetch<{ avgRating: number; ratingsCount: number }>(
+        `/api/quiz-arena/quizzes/${detailQuiz.id}/rate`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ rating: ratingScore, comment: ratingComment.trim() }),
+        }
+      );
+      showToast('¡Valoración guardada!', 'success');
+      setRatingComment('');
+      setDetailQuiz((prev) =>
+        prev ? { ...prev, avgRating: res.avgRating, ratingsCount: res.ratingsCount } : null
+      );
+      void openQuizDetail(detailQuiz);
+      void fetchQuizzes();
+    } catch (err: unknown) {
+      showToast(err instanceof Error ? err.message : 'No se pudo valorar', 'error');
+    } finally {
+      setSubmittingRating(false);
+    }
+  };
+
+  const handleDuplicateQuiz = async (quizId: string) => {
+    try {
+      await apiFetch(`/api/quiz-arena/quizzes/${quizId}/duplicate`, { method: 'POST' });
+      showToast('Quiz duplicado en "Mis Quizzes" como borrador.', 'success');
+      setDetailQuiz(null);
+      setActiveTab('mine');
+    } catch (err: unknown) {
+      showToast(err instanceof Error ? err.message : 'No se pudo duplicar', 'error');
+    }
+  };
+
+  const handleDeleteQuiz = async (quizId: string) => {
+    try {
+      await apiFetch(`/api/quiz-arena/quizzes/${quizId}`, { method: 'DELETE' });
+      showToast('Quiz eliminado.', 'info');
+      setDetailQuiz(null);
+      void fetchQuizzes();
+    } catch (err: unknown) {
+      showToast(err instanceof Error ? err.message : 'No se pudo eliminar', 'error');
+    }
+  };
+
+  const handleSubmitReview = async (quizId: string) => {
+    try {
+      await apiFetch(`/api/quiz-arena/quizzes/${quizId}/submit-review`, { method: 'POST' });
+      showToast('Quiz enviado a revisión del equipo moderador.', 'success');
+      setDetailQuiz(null);
+      void fetchQuizzes();
+    } catch (err: unknown) {
+      showToast(err instanceof Error ? err.message : 'No se pudo enviar a revisión', 'error');
+    }
+  };
+
+  const handleReportQuiz = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!reportTargetId) return;
+    try {
+      await apiFetch('/api/quiz-arena/reports', {
+        method: 'POST',
+        body: JSON.stringify({
+          targetType: 'QUIZ',
+          targetId: reportTargetId,
+          reason: reportReason,
+          details: reportDetails.trim(),
+        }),
+      });
+      showToast('Reporte enviado al equipo de moderación.', 'success');
+      setReportTargetId(null);
+      setReportDetails('');
+    } catch {
+      showToast('Error al enviar reporte.', 'error');
+    }
+  };
+
+  const makeBlankQuestion = (type: QuizQuestionType = 'MULTIPLE_CHOICE', pos = 1): QuestionDraft => {
     const newId = `q_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-    let defaultOptions = [
-      { id: `${newId}_1`, text: 'Opción 1' },
-      { id: `${newId}_2`, text: 'Opción 2' },
-      { id: `${newId}_3`, text: 'Opción 3' },
-      { id: `${newId}_4`, text: 'Opción 4' },
+    let options = [
+      { id: `${newId}_1`, text: 'Opción A' },
+      { id: `${newId}_2`, text: 'Opción B' },
+      { id: `${newId}_3`, text: 'Opción C' },
+      { id: `${newId}_4`, text: 'Opción D' },
     ];
-    let defaultCorrect: Record<string, unknown> = { optionId: `${newId}_1` };
+    let correctAnswer: Record<string, unknown> = { optionId: `${newId}_1` };
 
     if (type === 'TRUE_FALSE') {
-      defaultOptions = [
+      options = [
         { id: `${newId}_t`, text: 'Verdadero' },
         { id: `${newId}_f`, text: 'Falso' },
       ];
-      defaultCorrect = { optionId: `${newId}_t` };
+      correctAnswer = { optionId: `${newId}_t` };
     } else if (type === 'SEQUENCE') {
-      defaultOptions = [
-        { id: `${newId}_s1`, text: 'Paso 1: Primer evento' },
-        { id: `${newId}_s2`, text: 'Paso 2: Segundo evento' },
-        { id: `${newId}_s3`, text: 'Paso 3: Tercer evento' },
+      options = [
+        { id: `${newId}_s1`, text: 'Paso 1' },
+        { id: `${newId}_s2`, text: 'Paso 2' },
+        { id: `${newId}_s3`, text: 'Paso 3' },
       ];
-      defaultCorrect = { order: [`${newId}_s1`, `${newId}_s2`, `${newId}_s3`] };
+      correctAnswer = { order: [`${newId}_s1`, `${newId}_s2`, `${newId}_s3`] };
     } else if (type === 'SHORT_ANSWER') {
-      defaultOptions = [];
-      defaultCorrect = { text: 'Respuesta' };
+      options = [];
+      correctAnswer = { text: 'Respuesta', accepted: ['Respuesta'] };
     }
 
-    const newQuestion: QuestionDraft = {
+    return {
       id: newId,
-      position: editorQuestions.length + 1,
+      position: pos,
       questionType: type,
-      prompt: 'Enunciado de la pregunta...',
-      options: defaultOptions,
-      correctAnswer: defaultCorrect,
+      prompt: '',
+      explanation: '',
+      imageUrl: '',
+      options,
+      correctAnswer,
+      revealMs: 3500,
       pointsBase: 800,
       timeLimitSec: editorTime,
+      difficulty: 'MEDIUM',
     };
-
-    setEditorQuestions([...editorQuestions, newQuestion]);
   };
 
-  // Save new Quiz
-  const handleSaveQuiz = async (publish: boolean) => {
+  const startNewQuiz = () => {
+    setEditingQuizId(null);
+    setEditorTitle('');
+    setEditorDesc('');
+    setEditorSubject('Matemáticas');
+    setEditorLanguage('es');
+    setEditorVisibility('PUBLIC');
+    setEditorTime(20);
+    setEditorPowerups(true);
+    setEditorQuestions([makeBlankQuestion('MULTIPLE_CHOICE', 1)]);
+    setActiveTab('EDITOR');
+  };
+
+  const loadQuizIntoEditor = async (quizId: string) => {
+    try {
+      const res = await apiFetch<{
+        quiz: QuizSummary;
+        questions: Array<{
+          id: string;
+          position: number;
+          questionType: QuizQuestionType;
+          prompt: string;
+          explanation?: string;
+          imageUrl: string | null;
+          options: Array<{ id: string; text: string }>;
+          correctAnswer?: Record<string, unknown>;
+          revealMs: number;
+          pointsBase: number;
+          timeLimitSec: number;
+          difficulty: QuizDifficulty;
+        }>;
+      }>(`/api/quiz-arena/quizzes/${quizId}`);
+
+      setEditingQuizId(res.quiz.id);
+      setEditorTitle(res.quiz.title);
+      setEditorDesc(res.quiz.description || '');
+      setEditorCategoryId(res.quiz.categoryId || categories[0]?.id || '');
+      setEditorSubject(res.quiz.subject || 'General');
+      setEditorLanguage((res.quiz.language as 'es' | 'ca' | 'en') || 'es');
+      setEditorVisibility((res.quiz.visibility as 'PUBLIC' | 'PRIVATE') || 'PUBLIC');
+      setEditorTime(res.quiz.defaultTimeSec || 20);
+      setEditorPowerups(res.quiz.powerupsEnabled !== false);
+      setEditorQuestions(
+        res.questions.map((q, idx) => ({
+          id: q.id,
+          position: idx + 1,
+          questionType: q.questionType,
+          prompt: q.prompt,
+          explanation: q.explanation || '',
+          imageUrl: q.imageUrl || '',
+          options: Array.isArray(q.options) ? q.options : [],
+          correctAnswer: q.correctAnswer || {},
+          revealMs: q.revealMs || 3500,
+          pointsBase: q.pointsBase || 800,
+          timeLimitSec: q.timeLimitSec || 20,
+          difficulty: q.difficulty || 'MEDIUM',
+        }))
+      );
+      setDetailQuiz(null);
+      setActiveTab('EDITOR');
+    } catch (err: unknown) {
+      showToast(err instanceof Error ? err.message : 'No se pudo cargar el quiz para editar', 'error');
+    }
+  };
+
+  const handleSaveQuiz = async (mode: 'DRAFT' | 'REVIEW' | 'PUBLISHED') => {
     if (!editorTitle.trim()) {
-      addToast('Ingresa un título para el quiz', 'error');
+      showToast('Ingresa un título para el quiz', 'error');
       return;
     }
-    if (editorQuestions.length < 1) {
-      addToast('Agrega al menos una pregunta al quiz', 'error');
+    if (editorQuestions.length < 1 || editorQuestions.some((q) => !q.prompt.trim())) {
+      showToast('Todas las preguntas deben tener enunciado.', 'error');
       return;
     }
 
     setSavingQuiz(true);
     try {
+      const targetStatus =
+        mode === 'DRAFT'
+          ? 'DRAFT'
+          : mode === 'REVIEW'
+          ? 'UNDER_REVIEW'
+          : isStaff
+          ? 'PUBLISHED'
+          : 'PUBLISHED';
+
       const payload = {
+        ...(editingQuizId ? { id: editingQuizId } : {}),
         title: editorTitle.trim(),
         description: editorDesc.trim(),
-        categorySlug: editorCategory,
-        subject: editorSubject.trim(),
-        difficulty: editorDifficulty,
-        timePerQuestionSec: editorTime,
-        status: publish ? 'PUBLISHED' : 'DRAFT',
-        questions: editorQuestions,
+        categoryId: editorCategoryId || null,
+        subject: editorSubject.trim() || 'General',
+        language: editorLanguage,
+        visibility: editorVisibility,
+        defaultTimeSec: editorTime,
+        powerupsEnabled: editorPowerups,
+        status: targetStatus,
+        questions: editorQuestions.map((q) => ({
+          questionType: q.questionType,
+          prompt: q.prompt.trim(),
+          explanation: q.explanation.trim(),
+          imageUrl: q.imageUrl.trim() || null,
+          options: q.options,
+          correctAnswer:
+            q.questionType === 'SEQUENCE'
+              ? { order: q.options.map((o) => o.id) }
+              : q.correctAnswer,
+          revealMs: q.revealMs,
+          timeLimitSec: q.timeLimitSec,
+          difficulty: q.difficulty,
+          pointsBase: q.pointsBase,
+        })),
       };
 
-      const res = await apiFetch<{ success: boolean; data: { quizId: string } }>(
-        '/api/quiz-arena/quizzes',
-        {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        }
-      );
+      const url = editingQuizId ? `/api/quiz-arena/quizzes/${editingQuizId}` : '/api/quiz-arena/quizzes';
+      const method = editingQuizId ? 'PUT' : 'POST';
+      await apiFetch<{ quiz: QuizSummary }>(url, {
+        method,
+        body: JSON.stringify(payload),
+      });
 
-      if (res && res.success) {
-        addToast(publish ? '¡Quiz publicado con éxito!' : 'Borrador guardado', 'success');
-        fetchQuizzes();
-        setActiveTab('COMMUNITY');
-      }
+      showToast(
+        targetStatus === 'DRAFT'
+          ? 'Borrador guardado en Mis Quizzes'
+          : targetStatus === 'UNDER_REVIEW'
+          ? 'Quiz enviado a revisión del administrador'
+          : '¡Quiz publicado con éxito!',
+        'success'
+      );
+      setEditingQuizId(null);
+      setActiveTab('mine');
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Error al guardar el quiz';
-      addToast(msg, 'error');
+      showToast(err instanceof Error ? err.message : 'Error al guardar el quiz', 'error');
     } finally {
       setSavingQuiz(false);
     }
   };
 
   return (
-    <div className="w-full max-w-6xl mx-auto flex flex-col gap-6 px-3 py-4 sm:px-6">
+    <div className="w-full max-w-6xl mx-auto flex flex-col gap-6 px-1 py-2">
       {/* Top Navigation Tabs */}
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-4">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {(
+            [
+              { id: 'official', label: 'Quizzes Oficiales' },
+              { id: 'community', label: 'Comunidad' },
+              { id: 'mine', label: 'Mis Quizzes' },
+              { id: 'favorites', label: 'Favoritos' },
+            ] as const
+          ).map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setActiveTab(t.id)}
+              className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-all ${
+                activeTab === t.id
+                  ? 'bg-indigo-600 text-white shadow-md'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+
           <button
             type="button"
-            onClick={() => setActiveTab('OFFICIAL')}
-            className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-all ${
-              activeTab === 'OFFICIAL'
-                ? 'bg-indigo-600 text-white shadow-md'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-            }`}
-          >
-            Quizzes Oficiales
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('COMMUNITY')}
-            className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-all ${
-              activeTab === 'COMMUNITY'
-                ? 'bg-indigo-600 text-white shadow-md'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-            }`}
-          >
-            Comunidad de Estudiantes
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              if (editorQuestions.length === 0) handleAddQuestion();
-              setActiveTab('EDITOR');
-            }}
+            onClick={startNewQuiz}
             className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-1.5 ${
               activeTab === 'EDITOR'
                 ? 'bg-indigo-600 text-white shadow-md'
@@ -295,16 +523,12 @@ export const QuizLibraryAndEditorView: React.FC<QuizLibraryAndEditorViewProps> =
             }`}
           >
             <Plus className="w-4 h-4" />
-            Crear Quiz
+            {editingQuizId && activeTab === 'EDITOR' ? 'Editando Quiz' : 'Crear Quiz'}
           </button>
         </div>
 
         {activeTab !== 'EDITOR' && (
-          <div className="flex items-center gap-2">
-            <span className="text-xs text-slate-500 font-mono">
-              {filteredQuizzes.length} disponibles
-            </span>
-          </div>
+          <span className="text-xs text-slate-500 font-mono">{quizzes.length} quizzes</span>
         )}
       </div>
 
@@ -312,201 +536,389 @@ export const QuizLibraryAndEditorView: React.FC<QuizLibraryAndEditorViewProps> =
       {activeTab === 'EDITOR' ? (
         <div className="flex flex-col gap-6">
           <div className="rounded-3xl p-6 bg-white/80 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col gap-4">
-            <h2 className="text-xl font-bold text-slate-900 dark:text-white flex items-center gap-2">
-              <Edit3 className="w-5 h-5 text-indigo-600" />
-              Creador de Quizzes Interactivos
-            </h2>
+            <div className="flex items-center justify-between">
+              <h2 className="text-xl font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <Edit3 className="w-5 h-5 text-indigo-600" />
+                {editingQuizId ? 'Editar Quiz' : 'Creador de Quizzes Interactivos'}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setActiveTab('mine')}
+                className="text-xs font-semibold text-slate-500 hover:text-slate-800"
+              >
+                Volver a Mis Quizzes
+              </button>
+            </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="flex flex-col gap-1.5">
-                <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                  Título del Quiz *
-                </label>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+              <div className="md:col-span-2 flex flex-col gap-1.5">
+                <label className="font-semibold text-slate-700 dark:text-slate-300">Título *</label>
                 <input
                   type="text"
                   value={editorTitle}
                   onChange={(e) => setEditorTitle(e.target.value)}
-                  placeholder="Ej: Desafío de Geografía Europea"
-                  className="px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  placeholder="Ej: Desafío de Física Cuántica"
+                  className="px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm"
                 />
               </div>
 
               <div className="flex flex-col gap-1.5">
-                <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                  Categoría
-                </label>
+                <label className="font-semibold text-slate-700 dark:text-slate-300">Categoría</label>
                 <select
-                  value={editorCategory}
-                  onChange={(e) => setEditorCategory(e.target.value)}
-                  className="px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  value={editorCategoryId}
+                  onChange={(e) => setEditorCategoryId(e.target.value)}
+                  className="px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm"
                 >
-                  {CATEGORIES.filter((c) => c.slug !== 'all').map((c) => (
-                    <option key={c.slug} value={c.slug}>
+                  {categories.map((c) => (
+                    <option key={c.id} value={c.id}>
                       {c.name}
                     </option>
                   ))}
                 </select>
               </div>
 
-              <div className="flex flex-col gap-1.5 md:col-span-2">
-                <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                  Descripción
-                </label>
-                <textarea
-                  value={editorDesc}
-                  onChange={(e) => setEditorDesc(e.target.value)}
-                  placeholder="Describe qué aprenderán los jugadores con este quiz..."
-                  rows={2}
-                  className="px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              <div className="flex flex-col gap-1.5">
+                <label className="font-semibold text-slate-700 dark:text-slate-300">Materia</label>
+                <input
+                  type="text"
+                  value={editorSubject}
+                  onChange={(e) => setEditorSubject(e.target.value)}
+                  placeholder="Ej: Matemáticas"
+                  className="px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm"
                 />
               </div>
 
               <div className="flex flex-col gap-1.5">
-                <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                  Dificultad
-                </label>
+                <label className="font-semibold text-slate-700 dark:text-slate-300">Idioma</label>
                 <select
-                  value={editorDifficulty}
-                  onChange={(e) => setEditorDifficulty(e.target.value as QuizDifficulty)}
+                  value={editorLanguage}
+                  onChange={(e) => setEditorLanguage(e.target.value as 'es' | 'ca' | 'en')}
                   className="px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm"
                 >
-                  <option value="EASY">Fácil</option>
-                  <option value="MEDIUM">Medio</option>
-                  <option value="HARD">Difícil</option>
+                  <option value="es">Español</option>
+                  <option value="ca">Català</option>
+                  <option value="en">English</option>
                 </select>
               </div>
 
               <div className="flex flex-col gap-1.5">
-                <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                  Tiempo por Pregunta (segundos)
+                <label className="font-semibold text-slate-700 dark:text-slate-300">
+                  Tiempo base (seg)
                 </label>
                 <input
                   type="number"
-                  min={10}
+                  min={8}
                   max={60}
                   value={editorTime}
                   onChange={(e) => setEditorTime(Number(e.target.value))}
                   className="px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm"
                 />
               </div>
+
+              <div className="md:col-span-3 flex flex-col gap-1.5">
+                <label className="font-semibold text-slate-700 dark:text-slate-300">Descripción</label>
+                <textarea
+                  value={editorDesc}
+                  onChange={(e) => setEditorDesc(e.target.value)}
+                  placeholder="Describe qué practicarán los estudiantes..."
+                  rows={2}
+                  className="px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm"
+                />
+              </div>
+
+              <div className="md:col-span-3 flex flex-wrap items-center gap-6">
+                <div className="flex items-center gap-2">
+                  <span className="font-semibold text-slate-700 dark:text-slate-300">Visibilidad:</span>
+                  <select
+                    value={editorVisibility}
+                    onChange={(e) => setEditorVisibility(e.target.value as 'PUBLIC' | 'PRIVATE')}
+                    className="px-3 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                  >
+                    <option value="PUBLIC">Público</option>
+                    <option value="PRIVATE">Privado</option>
+                  </select>
+                </div>
+
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={editorPowerups}
+                    onChange={(e) => setEditorPowerups(e.target.checked)}
+                  />
+                  <span>Permitir potenciadores en este quiz</span>
+                </label>
+              </div>
             </div>
           </div>
 
-          {/* Question List in Editor */}
+          {/* Question List */}
           <div className="flex flex-col gap-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="font-bold text-slate-900 dark:text-white text-base">
                 Preguntas ({editorQuestions.length})
               </h3>
-
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => handleAddQuestion('MULTIPLE_CHOICE')}
-                  className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 text-xs font-semibold"
-                >
-                  + Opción Múltiple
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleAddQuestion('TRUE_FALSE')}
-                  className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 text-xs font-semibold"
-                >
-                  + V/F
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleAddQuestion('SEQUENCE')}
-                  className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 text-xs font-semibold"
-                >
-                  + Secuencia
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleAddQuestion('SHORT_ANSWER')}
-                  className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 text-xs font-semibold"
-                >
-                  + Respuesta Corta
-                </button>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {QUESTION_TYPES.map((qt) => (
+                  <button
+                    key={qt.value}
+                    type="button"
+                    onClick={() =>
+                      setEditorQuestions((prev) => [
+                        ...prev,
+                        makeBlankQuestion(qt.value, prev.length + 1),
+                      ])
+                    }
+                    className="px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 text-slate-700 dark:text-slate-300 text-xs font-semibold"
+                  >
+                    + {qt.label}
+                  </button>
+                ))}
               </div>
             </div>
 
-            {editorQuestions.map((q, idx) => (
-              <div
-                key={q.id}
-                className="rounded-2xl p-5 bg-white/80 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col gap-3"
-              >
-                <div className="flex items-center justify-between">
-                  <span className="font-mono text-xs font-bold text-indigo-600 dark:text-indigo-400">
-                    Pregunta #{idx + 1} · {q.questionType}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setEditorQuestions(editorQuestions.filter((item) => item.id !== q.id))
-                    }
-                    className="p-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
-
-                <input
-                  type="text"
-                  value={q.prompt}
-                  onChange={(e) => {
-                    const updated = [...editorQuestions];
-                    updated[idx].prompt = e.target.value;
-                    setEditorQuestions(updated);
-                  }}
-                  placeholder="Escribe el enunciado de la pregunta..."
-                  className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm font-medium"
-                />
-
-                {/* Options edit */}
-                {['MULTIPLE_CHOICE', 'TRUE_FALSE', 'IMAGE_QUIZ'].includes(q.questionType) && (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-2">
-                    {q.options.map((opt, optIdx) => (
-                      <div
-                        key={opt.id}
-                        className={`flex items-center gap-2 p-2 rounded-xl border ${
-                          String(q.correctAnswer.optionId) === opt.id
-                            ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-400'
-                            : 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700'
-                        }`}
+            {editorQuestions.map((q, idx) => {
+              const previewImg = sanitizeQuizImageSource(q.imageUrl);
+              return (
+                <div
+                  key={q.id}
+                  className="rounded-2xl p-5 bg-white/80 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col gap-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-xs font-bold text-indigo-600 dark:text-indigo-400">
+                        #{idx + 1} · {QUESTION_TYPES.find((t) => t.value === q.questionType)?.label}
+                      </span>
+                      <select
+                        value={q.difficulty}
+                        onChange={(e) => {
+                          const updated = [...editorQuestions];
+                          updated[idx].difficulty = e.target.value as QuizDifficulty;
+                          setEditorQuestions(updated);
+                        }}
+                        className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-[11px]"
                       >
-                        <input
-                          type="radio"
-                          name={`correct_${q.id}`}
-                          checked={String(q.correctAnswer.optionId) === opt.id}
-                          onChange={() => {
-                            const updated = [...editorQuestions];
-                            updated[idx].correctAnswer = { optionId: opt.id };
-                            setEditorQuestions(updated);
-                          }}
-                        />
-                        <input
-                          type="text"
-                          value={opt.text}
-                          onChange={(e) => {
-                            const updated = [...editorQuestions];
-                            updated[idx].options[optIdx].text = e.target.value;
-                            setEditorQuestions(updated);
-                          }}
-                          className="flex-1 bg-transparent text-xs font-medium focus:outline-none"
-                        />
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            ))}
+                        <option value="EASY">Fácil</option>
+                        <option value="MEDIUM">Medio</option>
+                        <option value="HARD">Difícil</option>
+                      </select>
+                    </div>
 
-            {/* Actions */}
-            <div className="flex items-center justify-end gap-3 mt-4">
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={idx === 0}
+                        onClick={() => {
+                          const arr = [...editorQuestions];
+                          [arr[idx - 1], arr[idx]] = [arr[idx], arr[idx - 1]];
+                          setEditorQuestions(arr);
+                        }}
+                        className="p-1 rounded-lg text-slate-400 hover:text-slate-700 disabled:opacity-30"
+                      >
+                        <ArrowUp className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={idx === editorQuestions.length - 1}
+                        onClick={() => {
+                          const arr = [...editorQuestions];
+                          [arr[idx + 1], arr[idx]] = [arr[idx], arr[idx + 1]];
+                          setEditorQuestions(arr);
+                        }}
+                        className="p-1 rounded-lg text-slate-400 hover:text-slate-700 disabled:opacity-30"
+                      >
+                        <ArrowDown className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEditorQuestions(editorQuestions.filter((item) => item.id !== q.id))
+                        }
+                        className="p-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <input
+                    type="text"
+                    value={q.prompt}
+                    onChange={(e) => {
+                      const updated = [...editorQuestions];
+                      updated[idx].prompt = e.target.value;
+                      setEditorQuestions(updated);
+                    }}
+                    placeholder="Enunciado de la pregunta..."
+                    className="px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm font-medium"
+                  />
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                    <div className="sm:col-span-2">
+                      <input
+                        type="text"
+                        value={q.imageUrl}
+                        onChange={(e) => {
+                          const updated = [...editorQuestions];
+                          updated[idx].imageUrl = e.target.value;
+                          setEditorQuestions(updated);
+                        }}
+                        placeholder="URL de imagen o SVG seguro (opcional)"
+                        className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                      />
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        min={8}
+                        max={60}
+                        value={q.timeLimitSec}
+                        onChange={(e) => {
+                          const updated = [...editorQuestions];
+                          updated[idx].timeLimitSec = Number(e.target.value);
+                          setEditorQuestions(updated);
+                        }}
+                        className="w-1/2 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                        title="Segundos"
+                      />
+                      <input
+                        type="number"
+                        min={300}
+                        max={1500}
+                        step={50}
+                        value={q.pointsBase}
+                        onChange={(e) => {
+                          const updated = [...editorQuestions];
+                          updated[idx].pointsBase = Number(e.target.value);
+                          setEditorQuestions(updated);
+                        }}
+                        className="w-1/2 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                        title="Puntos base"
+                      />
+                    </div>
+                  </div>
+
+                  {previewImg && (
+                    <img
+                      src={previewImg}
+                      alt="Vista previa"
+                      className="max-h-32 w-fit rounded-xl border border-slate-200 dark:border-slate-700 p-1"
+                    />
+                  )}
+
+                  {/* Options by type */}
+                  {['MULTIPLE_CHOICE', 'TRUE_FALSE', 'IMAGE_QUIZ', 'OBSERVATION', 'MEMORY'].includes(
+                    q.questionType
+                  ) && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {q.options.map((opt, optIdx) => (
+                        <div
+                          key={opt.id}
+                          className={`flex items-center gap-2 p-2.5 rounded-xl border ${
+                            String(q.correctAnswer.optionId) === opt.id
+                              ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-400'
+                              : 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700'
+                          }`}
+                        >
+                          <input
+                            type="radio"
+                            name={`correct_${q.id}`}
+                            checked={String(q.correctAnswer.optionId) === opt.id}
+                            onChange={() => {
+                              const updated = [...editorQuestions];
+                              updated[idx].correctAnswer = { optionId: opt.id };
+                              setEditorQuestions(updated);
+                            }}
+                          />
+                          <input
+                            type="text"
+                            value={opt.text}
+                            onChange={(e) => {
+                              const updated = [...editorQuestions];
+                              updated[idx].options[optIdx].text = e.target.value;
+                              setEditorQuestions(updated);
+                            }}
+                            className="flex-1 bg-transparent text-xs font-medium focus:outline-none"
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {q.questionType === 'SEQUENCE' && (
+                    <div className="flex flex-col gap-2">
+                      <span className="text-[11px] text-slate-500">
+                        Introduce los pasos en el orden correcto (el juego los barajará):
+                      </span>
+                      {q.options.map((opt, optIdx) => (
+                        <div key={opt.id} className="flex items-center gap-2">
+                          <span className="font-mono text-xs text-indigo-500 w-5">{optIdx + 1}.</span>
+                          <input
+                            type="text"
+                            value={opt.text}
+                            onChange={(e) => {
+                              const updated = [...editorQuestions];
+                              updated[idx].options[optIdx].text = e.target.value;
+                              updated[idx].correctAnswer = {
+                                order: updated[idx].options.map((o) => o.id),
+                              };
+                              setEditorQuestions(updated);
+                            }}
+                            className="flex-1 px-3 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs"
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {q.questionType === 'SHORT_ANSWER' && (
+                    <div className="flex flex-col gap-1.5 text-xs">
+                      <label className="font-semibold text-slate-600 dark:text-slate-300">
+                        Respuestas aceptadas (separadas por coma):
+                      </label>
+                      <input
+                        type="text"
+                        value={
+                          Array.isArray(q.correctAnswer.accepted)
+                            ? (q.correctAnswer.accepted as string[]).join(', ')
+                            : String(q.correctAnswer.text || '')
+                        }
+                        onChange={(e) => {
+                          const list = e.target.value
+                            .split(',')
+                            .map((s) => s.trim())
+                            .filter(Boolean);
+                          const updated = [...editorQuestions];
+                          updated[idx].correctAnswer = {
+                            text: list[0] || '',
+                            accepted: list,
+                          };
+                          setEditorQuestions(updated);
+                        }}
+                        placeholder="Ej: París, Paris"
+                        className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                      />
+                    </div>
+                  )}
+
+                  <input
+                    type="text"
+                    value={q.explanation}
+                    onChange={(e) => {
+                      const updated = [...editorQuestions];
+                      updated[idx].explanation = e.target.value;
+                      setEditorQuestions(updated);
+                    }}
+                    placeholder="Explicación educativa tras revelar la respuesta (opcional)..."
+                    className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs"
+                  />
+                </div>
+              );
+            })}
+
+            <div className="flex flex-wrap items-center justify-end gap-3 mt-4">
               <button
                 type="button"
-                onClick={() => handleSaveQuiz(false)}
+                onClick={() => handleSaveQuiz('DRAFT')}
                 disabled={savingQuiz}
                 className="px-5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 font-semibold text-xs"
               >
@@ -514,11 +926,19 @@ export const QuizLibraryAndEditorView: React.FC<QuizLibraryAndEditorViewProps> =
               </button>
               <button
                 type="button"
-                onClick={() => handleSaveQuiz(true)}
+                onClick={() => handleSaveQuiz('REVIEW')}
+                disabled={savingQuiz}
+                className="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs shadow-sm"
+              >
+                Enviar a Revisión
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSaveQuiz('PUBLISHED')}
                 disabled={savingQuiz}
                 className="px-6 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs shadow-md"
               >
-                {savingQuiz ? 'Publicando...' : 'Publicar Quiz en la Comunidad'}
+                {savingQuiz ? 'Guardando...' : 'Publicar Ahora'}
               </button>
             </div>
           </div>
@@ -526,9 +946,8 @@ export const QuizLibraryAndEditorView: React.FC<QuizLibraryAndEditorViewProps> =
       ) : (
         /* Quizzes Library Explorer */
         <div className="flex flex-col gap-6">
-          {/* Search & Filter Toolbar */}
           <div className="flex flex-wrap items-center gap-3">
-            <div className="relative flex-1 min-w-[240px]">
+            <div className="relative flex-1 min-w-[220px]">
               <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
               <input
                 type="text"
@@ -542,10 +961,11 @@ export const QuizLibraryAndEditorView: React.FC<QuizLibraryAndEditorViewProps> =
             <select
               value={selectedCategory}
               onChange={(e) => setSelectedCategory(e.target.value)}
-              className="px-3.5 py-2.5 rounded-xl bg-white/80 dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-800 text-xs font-medium text-slate-700 dark:text-slate-300"
+              className="px-3 py-2.5 rounded-xl bg-white/80 dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-800 text-xs font-medium text-slate-700 dark:text-slate-300"
             >
-              {CATEGORIES.map((c) => (
-                <option key={c.slug} value={c.slug}>
+              <option value="ALL">Todas las categorías</option>
+              {categories.map((c) => (
+                <option key={c.id} value={c.id}>
                   {c.name}
                 </option>
               ))}
@@ -554,52 +974,79 @@ export const QuizLibraryAndEditorView: React.FC<QuizLibraryAndEditorViewProps> =
             <select
               value={selectedDifficulty}
               onChange={(e) => setSelectedDifficulty(e.target.value)}
-              className="px-3.5 py-2.5 rounded-xl bg-white/80 dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-800 text-xs font-medium text-slate-700 dark:text-slate-300"
+              className="px-3 py-2.5 rounded-xl bg-white/80 dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-800 text-xs font-medium text-slate-700 dark:text-slate-300"
             >
-              <option value="all">Todas las dificultades</option>
+              <option value="ALL">Cualquier dificultad</option>
               <option value="EASY">Fácil</option>
               <option value="MEDIUM">Medio</option>
               <option value="HARD">Difícil</option>
             </select>
+
+            <select
+              value={selectedLanguage}
+              onChange={(e) => setSelectedLanguage(e.target.value)}
+              className="px-3 py-2.5 rounded-xl bg-white/80 dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-800 text-xs font-medium text-slate-700 dark:text-slate-300"
+            >
+              <option value="ALL">Todos los idiomas</option>
+              <option value="es">Español</option>
+              <option value="ca">Català</option>
+              <option value="en">English</option>
+            </select>
+
+            <select
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as 'popular' | 'rating' | 'recent')}
+              className="px-3 py-2.5 rounded-xl bg-white/80 dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-800 text-xs font-medium text-slate-700 dark:text-slate-300"
+            >
+              <option value="popular">Más jugados</option>
+              <option value="rating">Mejor valorados</option>
+              <option value="recent">Más recientes</option>
+            </select>
           </div>
 
-          {/* Quizzes Grid */}
           {loading ? (
             <div className="min-h-[300px] flex items-center justify-center">
               <div className="w-8 h-8 border-4 border-indigo-600 border-t-transparent rounded-full animate-spin" />
             </div>
-          ) : filteredQuizzes.length === 0 ? (
+          ) : quizzes.length === 0 ? (
             <div className="min-h-[250px] rounded-3xl bg-white/40 dark:bg-slate-900/40 border border-slate-200 dark:border-slate-800 flex flex-col items-center justify-center text-center p-6 gap-2">
               <BookOpen className="w-10 h-10 text-slate-400 mb-1" />
               <p className="font-bold text-slate-700 dark:text-slate-200">No se encontraron quizzes</p>
               <p className="text-xs text-slate-400 max-w-xs">
-                Prueba con otros filtros o crea el primer quiz de esta categoría.
+                Prueba con otros filtros o crea tu propio quiz personalizado.
               </p>
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-              {filteredQuizzes.map((quiz) => (
+              {quizzes.map((quiz) => (
                 <div
                   key={quiz.id}
                   className="rounded-3xl p-5 bg-white/80 dark:bg-slate-900/80 backdrop-blur-md border border-slate-200/80 dark:border-slate-800 hover:border-indigo-400 dark:hover:border-indigo-600 shadow-sm transition-all flex flex-col justify-between gap-4 group"
                 >
                   <div className="flex flex-col gap-2.5">
-                    <div className="flex items-center justify-between">
-                      <span className="px-2.5 py-0.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-bold text-[11px] uppercase tracking-wider">
-                        {quiz.categoryName || quiz.subject}
-                      </span>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="px-2.5 py-0.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-bold text-[11px] uppercase tracking-wider">
+                          {quiz.subject || quiz.category?.name || 'General'}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-mono uppercase text-slate-500">
+                          {quiz.language || 'es'}
+                        </span>
+                        {quiz.isOfficial && (
+                          <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-bold">
+                            Oficial
+                          </span>
+                        )}
+                      </div>
+
                       <button
                         type="button"
                         onClick={() => handleToggleFavorite(quiz.id)}
                         className={`p-1.5 rounded-xl transition-colors ${
-                          quiz.isFavorited
-                            ? 'text-rose-500 fill-rose-500'
-                            : 'text-slate-400 hover:text-rose-500'
+                          quiz.isFavorited ? 'text-rose-500' : 'text-slate-400 hover:text-rose-500'
                         }`}
                       >
-                        <Heart
-                          className={`w-4 h-4 ${quiz.isFavorited ? 'fill-rose-500' : ''}`}
-                        />
+                        <Heart className={`w-4 h-4 ${quiz.isFavorited ? 'fill-rose-500' : ''}`} />
                       </button>
                     </div>
 
@@ -609,24 +1056,37 @@ export const QuizLibraryAndEditorView: React.FC<QuizLibraryAndEditorViewProps> =
                     <p className="text-xs text-slate-500 dark:text-slate-400 line-clamp-2 leading-relaxed">
                       {quiz.description || 'Pon a prueba tus conocimientos con este quiz interactivo.'}
                     </p>
+
+                    {activeTab === 'mine' && (
+                      <div className="flex flex-col gap-1">
+                        <span className="text-[11px] font-mono font-semibold text-indigo-600 dark:text-indigo-400">
+                          Estado: {quiz.status}
+                        </span>
+                        {quiz.status === 'REJECTED' && quiz.moderationReason && (
+                          <span className="text-[11px] text-rose-600 dark:text-rose-400">
+                            Motivo: {quiz.moderationReason}
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex flex-col gap-3 pt-3 border-t border-slate-100 dark:border-slate-800">
                     <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 font-mono">
-                      <span>{quiz.questionCount} preguntas</span>
+                      <span>{quiz.questionCount} preg.</span>
                       <span>·</span>
-                      <span>{quiz.difficulty}</span>
+                      <span>{quiz.playCount} partidas</span>
                       <span>·</span>
                       <span className="flex items-center gap-1 text-amber-500">
                         <Star className="w-3 h-3 fill-amber-500" />
-                        {quiz.ratingAverage > 0 ? quiz.ratingAverage.toFixed(1) : '5.0'}
+                        {quiz.ratingsCount > 0 ? quiz.avgRating.toFixed(1) : 'Nuevo'}
                       </span>
                     </div>
 
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
-                        onClick={() => setDetailQuiz(quiz)}
+                        onClick={() => openQuizDetail(quiz)}
                         className="flex-1 py-2 px-3 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold transition-colors"
                       >
                         Detalles
@@ -634,7 +1094,8 @@ export const QuizLibraryAndEditorView: React.FC<QuizLibraryAndEditorViewProps> =
                       <button
                         type="button"
                         onClick={() => onPlayQuiz(quiz.id, 'QUIZ_CLASSIC')}
-                        className="flex-1 py-2 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold transition-all shadow-md shadow-indigo-500/20 flex items-center justify-center gap-1.5"
+                        disabled={quiz.questionCount === 0}
+                        className="flex-1 py-2 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-xs font-bold transition-all shadow-md shadow-indigo-500/20 flex items-center justify-center gap-1.5"
                       >
                         <Play className="w-3.5 h-3.5 fill-white" />
                         Jugar
@@ -648,85 +1109,246 @@ export const QuizLibraryAndEditorView: React.FC<QuizLibraryAndEditorViewProps> =
         </div>
       )}
 
-      {/* Quiz Detail & Game Launch Modal */}
-      {detailQuiz && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-lg rounded-3xl p-6 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col gap-5">
-            <div className="flex items-center justify-between">
-              <span className="px-3 py-1 rounded-full bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-bold text-xs uppercase">
-                {detailQuiz.categoryName}
-              </span>
+      {/* Quiz Detail Modal */}
+      <GlobalModal
+        open={Boolean(detailQuiz)}
+        onClose={() => setDetailQuiz(null)}
+        maxWidthClass="max-w-2xl"
+        eyebrow={`${detailQuiz?.subject || detailQuiz?.category?.name || 'General'} · por ${detailQuiz?.creatorName || ''}`}
+        title={detailQuiz?.title || ''}
+        subtitle={detailQuiz?.description}
+        icon={<BookOpen className="w-5 h-5" />}
+        footer={
+          detailQuiz ? (
+            <div className="w-full flex flex-wrap items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setDetailQuiz(null)}
-                className="p-1 rounded-xl text-slate-400 hover:text-slate-600"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div>
-              <h3 className="text-xl font-bold text-slate-900 dark:text-white">
-                {detailQuiz.title}
-              </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                {detailQuiz.description}
-              </p>
-            </div>
-
-            {/* Mode selection for launching match */}
-            <div className="flex flex-col gap-2">
-              <label className="text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider">
-                Selecciona Modo de Juego:
-              </label>
-              <div className="grid grid-cols-2 gap-2 text-xs">
-                {[
-                  { mode: 'QUIZ_CLASSIC', label: 'Clásico Arcade', desc: 'Rondas con puntos y velocidad' },
-                  { mode: 'QUIZ_RACE', label: 'Carrera 2D', desc: 'Pista animada hacia la meta' },
-                  { mode: 'TEAM_BATTLE', label: 'Batalla de Equipos', desc: 'Azul vs Naranja en directo' },
-                  { mode: 'SURVIVAL_QUIZ', label: 'Supervivencia', desc: '3 vidas, el último en pie gana' },
-                ].map((m) => (
-                  <button
-                    key={m.mode}
-                    type="button"
-                    onClick={() => setSelectedMode(m.mode as QuizArenaMode)}
-                    className={`p-3 rounded-2xl border text-left transition-all ${
-                      selectedMode === m.mode
-                        ? 'bg-indigo-50 dark:bg-indigo-950/60 border-indigo-500 text-indigo-950 dark:text-white ring-2 ring-indigo-500/30'
-                        : 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
-                    }`}
-                  >
-                    <div className="font-bold">{m.label}</div>
-                    <div className="text-[10px] text-slate-500">{m.desc}</div>
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-100 dark:border-slate-800">
-              <button
-                type="button"
-                onClick={() => setDetailQuiz(null)}
-                className="px-4 py-2 text-xs font-semibold text-slate-600 dark:text-slate-300"
+                className="px-4 py-2 rounded-xl text-xs font-semibold text-[var(--ms-text-muted)] hover:bg-[var(--ms-surface-inset)] whitespace-nowrap shrink-0"
               >
                 Cerrar
               </button>
               <button
                 type="button"
+                disabled={detailQuiz.questionCount === 0}
                 onClick={() => {
                   const qId = detailQuiz.id;
                   setDetailQuiz(null);
                   onPlayQuiz(qId, selectedMode);
                 }}
-                className="px-6 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs shadow-lg shadow-indigo-500/25 flex items-center gap-2"
+                className="liquid-btn-primary px-5 py-2.5 rounded-2xl font-bold text-xs flex items-center gap-2 disabled:opacity-40 whitespace-nowrap shrink-0"
               >
                 <Play className="w-4 h-4 fill-white" />
                 Crear Sala con este Quiz
               </button>
             </div>
+          ) : null
+        }
+      >
+        {detailQuiz && (
+          <div className="space-y-5">
+            {/* Action toolbar */}
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <button
+                type="button"
+                onClick={() => handleToggleFavorite(detailQuiz.id)}
+                className="px-3 py-1.5 rounded-xl ms-surface-inset hover:border-rose-400 text-[var(--ms-text)] font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <Heart className={`w-3.5 h-3.5 ${detailQuiz.isFavorited ? 'fill-rose-500 text-rose-500' : ''}`} />
+                {detailQuiz.isFavorited ? 'En favoritos' : 'Favorito'}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleDuplicateQuiz(detailQuiz.id)}
+                className="px-3 py-1.5 rounded-xl ms-surface-inset text-[var(--ms-text)] font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                Duplicar
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setReportTargetId(detailQuiz.id)}
+                className="px-3 py-1.5 rounded-xl ms-surface-inset text-[var(--ms-text)] font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <Flag className="w-3.5 h-3.5" />
+                Reportar
+              </button>
+
+              {(detailQuiz.creatorId === user?.id || isStaff) && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => loadQuizIntoEditor(detailQuiz.id)}
+                    className="px-3 py-1.5 rounded-xl bg-indigo-500/12 border border-indigo-500/30 text-indigo-600 dark:text-indigo-300 font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  >
+                    <Edit3 className="w-3.5 h-3.5" />
+                    Editar
+                  </button>
+
+                  {['DRAFT', 'REJECTED'].includes(detailQuiz.status) && (
+                    <button
+                      type="button"
+                      onClick={() => handleSubmitReview(detailQuiz.id)}
+                      className="px-3 py-1.5 rounded-xl bg-amber-500 text-slate-950 font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      Enviar a revisión
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteQuiz(detailQuiz.id)}
+                    className="px-3 py-1.5 rounded-xl bg-rose-500/12 border border-rose-500/30 text-rose-600 dark:text-rose-400 font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Eliminar
+                  </button>
+                </>
+              )}
+            </div>
+
+            {/* Mode selection */}
+            <div className="space-y-2.5">
+              <label className="block text-xs font-bold text-[var(--ms-text-muted)] uppercase tracking-wider">
+                Selecciona Modo de Juego
+              </label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                {[
+                  { mode: 'QUIZ_CLASSIC', label: 'Clásico', desc: 'Puntos por precisión y rachas' },
+                  { mode: 'QUIZ_RACE', label: 'Carrera 2D', desc: 'Meta en pista con velocidad' },
+                  { mode: 'TEAM_BATTLE', label: 'Equipos', desc: 'Duelo Azul vs Naranja' },
+                  { mode: 'SURVIVAL_QUIZ', label: 'Supervivencia', desc: '3 vidas máximas por ronda' },
+                  { mode: 'RANDOM_SHOW', label: 'Random Show', desc: 'Eventos y reglas dinámicas' },
+                ].map((m) => (
+                  <ModalOptionCard
+                    key={m.mode}
+                    selected={selectedMode === m.mode}
+                    onClick={() => setSelectedMode(m.mode as QuizArenaMode)}
+                    title={m.label}
+                    description={m.desc}
+                  />
+                ))}
+              </div>
+            </div>
+
+            {/* Ratings */}
+            <form onSubmit={handleRateQuiz} className="rounded-2xl p-4 ms-surface-inset flex flex-col gap-3">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-bold text-[var(--ms-text)]">
+                  Valorar este quiz ({detailQuiz.ratingsCount} valoraciones ·{' '}
+                  {detailQuiz.ratingsCount > 0 ? detailQuiz.avgRating.toFixed(1) : 'Sin votos'})
+                </span>
+                <div className="flex items-center gap-1">
+                  {[1, 2, 3, 4, 5].map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      onClick={() => setRatingScore(n)}
+                      className="p-0.5"
+                    >
+                      <Star
+                        className={`w-4 h-4 ${
+                          n <= ratingScore ? 'text-amber-500 fill-amber-500' : 'text-slate-300 dark:text-slate-600'
+                        }`}
+                      />
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={ratingComment}
+                  onChange={(e) => setRatingComment(e.target.value)}
+                  placeholder="Comentario breve sobre la calidad del quiz (opcional)..."
+                  maxLength={240}
+                  className="flex-1 px-3 py-2 rounded-xl ms-surface text-xs text-[var(--ms-text)]"
+                />
+                <button
+                  type="submit"
+                  disabled={submittingRating}
+                  className="liquid-btn-primary px-4 py-2 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0"
+                >
+                  Enviar
+                </button>
+              </div>
+              {detailRatings.length > 0 && (
+                <div className="flex flex-col gap-1.5 max-h-28 overflow-y-auto pt-1">
+                  {detailRatings.slice(0, 5).map((r) => (
+                    <div key={r.id} className="text-[11px] text-[var(--ms-text-muted)] flex items-center justify-between gap-2">
+                      <span>
+                        <strong className="text-[var(--ms-text)]">{r.userName}</strong>: {r.comment || `${r.rating} estrellas`}
+                      </span>
+                      <span className="text-amber-500 font-mono tabular-nums">{r.rating}★</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </form>
           </div>
-        </div>
-      )}
+        )}
+      </GlobalModal>
+
+      {/* Report Modal */}
+      <GlobalModal
+        open={Boolean(reportTargetId)}
+        onClose={() => {
+          setReportTargetId(null);
+          setReportDetails('');
+        }}
+        layer="confirm"
+        maxWidthClass="max-w-md"
+        eyebrow="Moderación Quiz Arena"
+        title="Reportar Quiz"
+        subtitle="Cuéntanos qué problema has encontrado para que el equipo lo revise."
+        icon={<Flag className="w-5 h-5 text-rose-500" />}
+        isDirty={Boolean(reportDetails.trim())}
+        footer={
+          <div className="w-full flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setReportTargetId(null);
+                setReportDetails('');
+              }}
+              className="px-4 py-2 rounded-xl text-xs font-semibold text-[var(--ms-text-muted)] hover:bg-[var(--ms-surface-inset)]"
+            >
+              Cancelar
+            </button>
+            <button
+              type="submit"
+              form="qa-library-report-form"
+              className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold"
+            >
+              Enviar Reporte
+            </button>
+          </div>
+        }
+      >
+        <form id="qa-library-report-form" onSubmit={handleReportQuiz} className="space-y-4">
+          <ModalFormField label="Motivo del reporte" required>
+            <input
+              type="text"
+              required
+              value={reportReason}
+              onChange={(e) => setReportReason(e.target.value)}
+              className="w-full px-3 py-2 rounded-xl ms-surface-inset text-xs text-[var(--ms-text)]"
+            />
+          </ModalFormField>
+          <ModalFormField label="Detalles adicionales">
+            <textarea
+              rows={3}
+              value={reportDetails}
+              onChange={(e) => setReportDetails(e.target.value)}
+              placeholder="Ej. Respuesta incorrecta en la pregunta 3..."
+              className="w-full px-3 py-2 rounded-xl ms-surface-inset text-xs text-[var(--ms-text)]"
+            />
+          </ModalFormField>
+        </form>
+      </GlobalModal>
     </div>
   );
 };

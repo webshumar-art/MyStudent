@@ -592,6 +592,7 @@ export const missions = pgTable('missions', {
   targetCount: integer('target_count').notNull().default(1),
   xpReward: integer('xp_reward').notNull().default(30),
   coinReward: integer('coin_reward').notNull().default(10),
+  seasonPointsReward: integer('season_points_reward').notNull().default(0),
   category: text('category').notNull().default('GENERAL'),
   icon: text('icon').notNull().default('Target'),
   seasonId: uuid('season_id').references(() => seasons.id, { onDelete: 'set null' }),
@@ -1227,10 +1228,20 @@ export const seasons = pgTable('seasons', {
   description: text('description').notNull().default(''),
   themeKey: text('theme_key').notNull().default('aurora'),
   coverImageUrl: text('cover_image_url'),
+  bannerUrl: text('banner_url'),
+  iconKey: text('icon_key').notNull().default('Trophy'),
+  colorAccent: text('color_accent').notNull().default('#2563EB'),
   startsAt: timestamp('starts_at', { withTimezone: true }).notNull(),
   endsAt: timestamp('ends_at', { withTimezone: true }).notNull(),
-  status: text('status').notNull().default('UPCOMING'), // UPCOMING | ACTIVE | ENDED
+  status: text('status').notNull().default('UPCOMING'), // DRAFT | UPCOMING | ACTIVE | PAUSED | ENDED | ARCHIVED
   isPaused: boolean('is_paused').notNull().default(false),
+  collectiveGoalTarget: integer('collective_goal_target').notNull().default(0),
+  collectiveGoalProgress: integer('collective_goal_progress').notNull().default(0),
+  linkedQuizIdsJson: jsonb('linked_quiz_ids_json').$type<string[]>().notNull().default([]),
+  autoActivate: boolean('auto_activate').notNull().default(true),
+  autoFinalize: boolean('auto_finalize').notNull().default(true),
+  archivedAt: timestamp('archived_at', { withTimezone: true }),
+  proposalId: uuid('proposal_id'),
   rewardsConfig: jsonb('rewards_config').$type<Record<string, { xp: number; coins: number }>>().notNull().default({}),
   levelsConfig: jsonb('levels_config').$type<Array<{ level: number; requiredPoints: number; label: string }>>().notNull().default([]),
   specialEventsJson: jsonb('special_events_json').$type<Array<Record<string, unknown>>>().notNull().default([]),
@@ -5057,8 +5068,13 @@ export const qaQuizzes = pgTable(
     educationLevel: text('education_level').notNull().default('ALL'),
     coverImageUrl: text('cover_image_url'),
     isOfficial: boolean('is_official').notNull().default(false),
+    language: text('language').notNull().default('es'),
     visibility: text('visibility').notNull().default('PUBLIC'),
     status: text('status').notNull().default('PUBLISHED'),
+    moderationReason: text('moderation_reason').notNull().default(''),
+    moderatedBy: uuid('moderated_by').references(() => profiles.id, { onDelete: 'set null' }),
+    moderatedAt: timestamp('moderated_at', { withTimezone: true }),
+    archivedAt: timestamp('archived_at', { withTimezone: true }),
     tagsJson: jsonb('tags_json').$type<string[]>().notNull().default([]),
     playCount: integer('play_count').notNull().default(0),
     favoriteCount: integer('favorite_count').notNull().default(0),
@@ -5186,6 +5202,7 @@ export const qaRoomPlayers = pgTable(
     userId: uuid('user_id')
       .notNull()
       .references(() => profiles.id, { onDelete: 'cascade' }),
+    customNickname: text('custom_nickname'),
     teamKey: text('team_key').notNull().default('NONE'),
     avatarId: text('avatar_id').notNull().default('owl'),
     avatarColor: text('avatar_color').notNull().default('#2563EB'),
@@ -5613,6 +5630,9 @@ export const exchangeResources = pgTable(
     previewText: text('preview_text').notNull().default(''),
     copyrightConfirmed: boolean('copyright_confirmed').notNull().default(false),
     status: text('status').notNull().default('PUBLISHED'),
+    isFeatured: boolean('is_featured').notNull().default(false),
+    isOfficial: boolean('is_official').notNull().default(false),
+    archivedAt: timestamp('archived_at', { withTimezone: true }),
     downloadsCount: integer('downloads_count').notNull().default(0),
     favoritesCount: integer('favorites_count').notNull().default(0),
     avgRatingX100: integer('avg_rating_x100').notNull().default(0),
@@ -5741,6 +5761,66 @@ export const exchangeModerationLogs = pgTable('exchange_moderation_logs', {
   metadata: jsonb('metadata').$type<Record<string, unknown>>().notNull().default({}),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
+
+export const qaQuizModerationLogs = pgTable(
+  'qa_quiz_moderation_logs',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    quizId: uuid('quiz_id').references(() => qaQuizzes.id, { onDelete: 'set null' }),
+    moderatorId: uuid('moderator_id')
+      .notNull()
+      .references(() => profiles.id, { onDelete: 'cascade' }),
+    action: text('action').notNull(),
+    reason: text('reason').notNull().default(''),
+    metadata: jsonb('metadata').$type<Record<string, unknown>>().notNull().default({}),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('qa_quiz_mod_logs_quiz_idx').on(table.quizId, table.createdAt)]
+);
+
+export const seasonProposals = pgTable(
+  'season_proposals',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    authorId: uuid('author_id')
+      .notNull()
+      .references(() => profiles.id, { onDelete: 'cascade' }),
+    title: text('title').notNull(),
+    description: text('description').notNull().default(''),
+    themeKey: text('theme_key').notNull().default('aurora'),
+    generalIdea: text('general_idea').notNull().default(''),
+    suggestedActivities: text('suggested_activities').notNull().default(''),
+    suggestedMissionsJson: jsonb('suggested_missions_json')
+      .$type<Array<{ title: string; description?: string; targetCount?: number }>>()
+      .notNull()
+      .default([]),
+    suggestedQuizIdeas: text('suggested_quiz_ideas').notNull().default(''),
+    suggestedEventsJson: jsonb('suggested_events_json')
+      .$type<Array<{ title: string; description?: string }>>()
+      .notNull()
+      .default([]),
+    suggestedRewardsJson: jsonb('suggested_rewards_json')
+      .$type<Array<{ title: string; rewardType?: string; tierLevel?: number }>>()
+      .notNull()
+      .default([]),
+    referenceImageUrl: text('reference_image_url'),
+    rationale: text('rationale').notNull().default(''),
+    status: text('status').notNull().default('PENDING'), // PENDING | IN_REVIEW | NEEDS_CHANGES | APPROVED | REJECTED | CONVERTED | ARCHIVED
+    adminInternalNotes: text('admin_internal_notes').notNull().default(''),
+    adminPublicComment: text('admin_public_comment').notNull().default(''),
+    rejectionReason: text('rejection_reason').notNull().default(''),
+    reviewedBy: uuid('reviewed_by').references(() => profiles.id, { onDelete: 'set null' }),
+    reviewedAt: timestamp('reviewed_at', { withTimezone: true }),
+    convertedSeasonId: uuid('converted_season_id').references(() => seasons.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('season_proposals_author_idx').on(table.authorId, table.createdAt),
+    index('season_proposals_status_idx').on(table.status, table.createdAt),
+  ]
+);
+
 
 
 

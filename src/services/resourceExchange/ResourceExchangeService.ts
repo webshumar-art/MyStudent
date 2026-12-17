@@ -18,6 +18,7 @@ import { ensureAdvancedCatalogsSeeded } from '../advancedSeed.ts';
 import { awardXpAndEvaluate } from '../gamification.ts';
 import { recordMissionProgress } from '../missions/MissionsService.ts';
 import { broadcastToUser } from '../realtime.ts';
+import { sanitizeSafeHttpOrAppUrl } from '../../lib/urlSafety.ts';
 
 function sanitizeText(raw: unknown, maxLen: number): string {
   return String(raw ?? '')
@@ -98,6 +99,8 @@ export async function getExchangeExplorer(params: {
 
   if (params.scope === 'favorites') {
     rows = rows.filter((r) => favSet.has(r.resource.id));
+  } else if (params.scope === 'featured') {
+    rows = rows.filter((r) => r.resource.isFeatured || r.resource.isOfficial);
   }
   if (params.categoryId) {
     rows = rows.filter((r) => r.resource.categoryId === params.categoryId);
@@ -128,6 +131,8 @@ export async function getExchangeExplorer(params: {
   const enriched = rows.map((r) => {
     const subjLower = r.resource.subjectName.toLowerCase();
     const preferenceScore =
+      (r.resource.isFeatured ? 25 : 0) +
+      (r.resource.isOfficial ? 15 : 0) +
       (mySubjects.some((ms) => subjLower.includes(ms) || ms.includes(subjLower)) ? 30 : 0) +
       (myLevel && r.resource.educationLevel === myLevel ? 15 : 0) +
       Math.round(r.resource.avgRatingX100 / 25) +
@@ -151,7 +156,11 @@ export async function getExchangeExplorer(params: {
   } else if (params.sort === 'favorites') {
     enriched.sort((a, b) => b.favoritesCount - a.favoritesCount || b.downloadsCount - a.downloadsCount);
   } else {
-    enriched.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    enriched.sort(
+      (a, b) =>
+        (b.isFeatured ? 1 : 0) - (a.isFeatured ? 1 : 0) ||
+        new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
   }
 
   const recommended = [...enriched]
@@ -222,8 +231,10 @@ export async function createExchangeResource(
   if (!payload.copyrightConfirmed) {
     throw new Error('Debes confirmar que el contenido es propio o libre para compartir.');
   }
-  if (!payload.fileUrl && !payload.externalUrl && !payload.quizId && !payload.previewText) {
-    throw new Error('Adjunta un archivo, enlace válido, quiz o texto de estudio.');
+  const cleanFileUrl = sanitizeSafeHttpOrAppUrl(payload.fileUrl, 500);
+  const cleanExternalUrl = sanitizeSafeHttpOrAppUrl(payload.externalUrl, 500);
+  if (!cleanFileUrl && !cleanExternalUrl && !payload.quizId && !payload.previewText) {
+    throw new Error('Adjunta un archivo o enlace HTTP/HTTPS válido, un quiz o texto de estudio.');
   }
 
   const rType = VALID_RESOURCE_TYPES.has(String(payload.resourceType || 'NOTES'))
@@ -242,11 +253,11 @@ export async function createExchangeResource(
       educationLevel: sanitizeText(payload.educationLevel || 'ALL', 50) || 'ALL',
       course: sanitizeText(payload.course || '', 60),
       tagsJson: Array.isArray(payload.tags) ? payload.tags.slice(0, 10).map((t) => sanitizeText(t, 32)).filter(Boolean) : [],
-      fileUrl: payload.fileUrl ? String(payload.fileUrl).slice(0, 500) : null,
+      fileUrl: cleanFileUrl,
       fileName: payload.fileName ? sanitizeText(payload.fileName, 140) : null,
       fileMime: payload.fileMime ? sanitizeText(payload.fileMime, 120) : null,
       fileSizeBytes: Math.max(0, Number(payload.fileSizeBytes || 0)),
-      externalUrl: payload.externalUrl ? String(payload.externalUrl).slice(0, 500) : null,
+      externalUrl: cleanExternalUrl,
       quizId: payload.quizId || null,
       previewText: sanitizeText(payload.previewText || '', 2500),
       copyrightConfirmed: true,
@@ -264,6 +275,62 @@ export async function createExchangeResource(
   await recordMissionProgress(userId, 'PUBLISH_RESOURCE', 1).catch(() => undefined);
 
   return created;
+}
+
+export async function updateExchangeResource(
+  userId: string,
+  resourceId: string,
+  payload: {
+    title?: string;
+    description?: string;
+    categoryId?: string | null;
+    resourceType?: string;
+    subjectName?: string;
+    educationLevel?: string;
+    course?: string;
+    tags?: string[];
+    externalUrl?: string | null;
+    previewText?: string;
+  },
+  isAdmin = false
+) {
+  const [existing] = await db.select().from(exchangeResources).where(eq(exchangeResources.id, resourceId)).limit(1);
+  if (!existing) throw new Error('Recurso no encontrado.');
+  if (existing.authorId !== userId && !isAdmin) {
+    throw new Error('No tienes permiso para editar este recurso.');
+  }
+
+  const title = payload.title !== undefined ? sanitizeText(payload.title, 140) : existing.title;
+  if (!title) throw new Error('El título del recurso es obligatorio.');
+
+  const rType =
+    payload.resourceType && VALID_RESOURCE_TYPES.has(String(payload.resourceType))
+      ? String(payload.resourceType)
+      : existing.resourceType;
+
+  const [updated] = await db
+    .update(exchangeResources)
+    .set({
+      title,
+      description: payload.description !== undefined ? sanitizeText(payload.description, 1000) : existing.description,
+      categoryId: payload.categoryId !== undefined ? payload.categoryId || null : existing.categoryId,
+      resourceType: rType,
+      subjectName: payload.subjectName !== undefined ? sanitizeText(payload.subjectName, 80) || 'General' : existing.subjectName,
+      educationLevel:
+        payload.educationLevel !== undefined ? sanitizeText(payload.educationLevel, 50) || 'ALL' : existing.educationLevel,
+      course: payload.course !== undefined ? sanitizeText(payload.course, 60) : existing.course,
+      tagsJson: Array.isArray(payload.tags)
+        ? payload.tags.slice(0, 10).map((t) => sanitizeText(t, 32)).filter(Boolean)
+        : existing.tagsJson,
+      externalUrl:
+        payload.externalUrl !== undefined ? sanitizeSafeHttpOrAppUrl(payload.externalUrl, 500) : existing.externalUrl,
+      previewText: payload.previewText !== undefined ? sanitizeText(payload.previewText, 2500) : existing.previewText,
+      updatedAt: new Date(),
+    })
+    .where(eq(exchangeResources.id, existing.id))
+    .returning();
+
+  return updated;
 }
 
 export async function getExchangeResourceDetail(resourceId: string, userId: string) {
@@ -418,6 +485,18 @@ export async function createExchangeCollection(userId: string, name: string, des
     })
     .returning();
   return created;
+}
+
+export async function deleteExchangeCollection(userId: string, collectionId: string) {
+  const [col] = await db
+    .select()
+    .from(exchangeCollections)
+    .where(and(eq(exchangeCollections.id, collectionId), eq(exchangeCollections.userId, userId)))
+    .limit(1);
+  if (!col) throw new Error('Colección no encontrada.');
+  if (col.isDefault) throw new Error('Las colecciones base no se pueden eliminar.');
+  await db.delete(exchangeCollections).where(eq(exchangeCollections.id, col.id));
+  return { deletedId: col.id };
 }
 
 export async function toggleResourceInCollection(userId: string, collectionId: string, resourceId: string) {
